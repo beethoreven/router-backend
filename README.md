@@ -1,40 +1,60 @@
-# router-backend
+# 中文
 
-好幾個 App 共用的一個後端服務（Render 免費方案、單一 worker）。每個 App 掛在自己的網址前綴底下：
+## router-backend — 好幾個 App 共用的後端服務
+
+一個部署在 Render 的 Flask 服務，把好幾個 App 的後端放在同一個行程裡，每個 App 掛在自己的網址前綴底下。這份文件分成兩個獨立的部分，請依需求閱讀:
+
+- **[專案報告](#專案報告)**：服務怎麼分給各 App、共用了哪些機制、為什麼這樣設計
+- **[架設 SOP](#架設-sop)**：在本機跑起來、跑測試、部署到 Render 的步驟
+
+這兩部分刻意分開，不要交叉閱讀；報告是背景知識，SOP 是操作手冊。
+
+---
+
+## 專案報告
+
+### 這是什麼
+
+好幾個個人專案都需要一個小後端，但 Render 免費方案的時數是整個 workspace 共用的，每個專案各開一個服務會很快用完。所以把它們合成一個服務：
 
 ```
 https://router-backend-3hl2.onrender.com
-  /health            保活用，不載入任何 app、不碰資料庫（每 10 分鐘由外部排程打一次）
-  /ready             每個 app 載不載得起來（不碰資料庫）
+  /health            保活用，不載入任何 App、不碰資料庫
+  /ready             每個 App 載不載得起來（不碰資料庫）
   /all-mo-diary/...  全心日記（apps/all_mo_diary）
   /mama-fufood/...   媽媽記副食品（apps/mama_fufood）
   /mama-stocker/...  LINE 股票資訊 bot（apps/mama_stocker）
   /fireless-war/...  願浮沉2：無火戰爭（apps/fireless_war）
 ```
 
-## 目錄
+各 App 的 API、資料與上線步驟，寫在各自專案的 README。
+
+### 系統架構
 
 ```
 wsgi.py               gunicorn 進入點
 router/
-  root.py             MOUNTS（有哪些 app）、/health、/ready
-  dispatcher.py       每個 app 延遲載入；載入失敗只有那個前綴回 503
+  root.py             MOUNTS（有哪些 App）、/health、/ready
+  dispatcher.py       每個 App 延遲載入；載入失敗只有那個前綴回 503
   settings.py         讀 <APP>__ 前綴的環境變數；設定寫錯服務直接起不來
-shared/               各 app 共用的安全機制與基礎設施（見下表）
+shared/               各 App 共用的安全機制與基礎設施（見下一節）
 apps/<套件>/          每個 App 一個套件，進入點是 create_app(settings)
-tests/                router 與 shared 的測試；tests/<套件>/ 是各 app 自己的
+tests/                router 與 shared 的測試；tests/<套件>/ 是各 App 自己的
 ```
 
-## 共用的部分（`shared/`）
+**一個 App 壞掉不拖垮其他 App。** 每個 App 在第一次有請求時才載入；載入失敗，只有那個前綴回 503，其他前綴照常。`/health` 不載入任何 App，所以保活不會因為某個 App 的問題而失敗。
 
-API 每個 App 不同，留在各自的 app；跟 API 沒有直接關係的安全機制與基礎設施只寫一份：
+### 共用的部分（`shared/`）
+
+API 每個 App 不同，留在各自的 App；跟 API 沒有直接關係的安全機制與基礎設施只寫一份：
 
 | 模組 | 做什麼 |
 |---|---|
 | `google_auth` | 驗 Google ID Token：形狀與 `kid` 先擋、Google 公鑰快取、抓公鑰 10 秒逾時；「無效」回 None、「Google 連不上」丟 `VerificationUnavailable`（回 503，不登出） |
 | `app_pass` | App 自己的無狀態登入通行證（HMAC、180 天、30 天後換新） |
-| `admin_auth` | 管理後台：session（不透明 token＋HMAC 標籤、滑動到期）、管理員名單、`require_admin` 門 |
-| `database` | 每次開一條連線、每個 app 與整個行程兩層上限、逾時、advisory lock 下建表一次 |
+| `admin_auth` | 管理後台：session（只存 token 的 SHA-256、滑動到期）、管理員名單、`require_admin` 門 |
+| `audit_log` | 管理後台的操作紀錄：每個寫入與被拒絕的請求，不記內容與 IP |
+| `database` | 每次開一條連線、每個 App 與整個行程兩層上限、逾時、advisory lock 下建表一次 |
 | `payload` | 請求大小上限、gzip 解壓上限（防壓縮炸彈） |
 | `quota` | 每人每天的次數（記憶體、台北時間） |
 | `rejections` | 被拒絕的請求只計數，每分鐘一行彙總 |
@@ -42,61 +62,308 @@ API 每個 App 不同，留在各自的 app；跟 API 沒有直接關係的安�
 | `flask_app` | `new_app`：統一的 JSON 錯誤、大小上限；`allow_cors`：只收精確的來源 |
 | `timeutil`、`textutil` | 現在時間、台北的「今天」、版本戳記；字素計數 |
 
-只有一個 app 用到的東西留在那個 app，就算跟安全有關也一樣（例如 LINE webhook 簽章）。等第二個 app 也要用，再搬進 `shared/`。`shared/` 的改動會同時影響每個 app，要單獨改、跑過每個 app 的測試。
+只有一個 App 用到的東西留在那個 App，就算跟安全有關也一樣（例如 LINE webhook 簽章）；等第二個 App 也要用，才搬進 `shared/`。`shared/` 的改動會同時影響每個 App。
 
-## 開發規則
+### 設定：每個 App 一組前綴
 
-測試會檢查的：
+所有 App 在同一份環境變數裡，所以每個變數都帶 App 的前綴：App 名稱轉大寫、連字號換成底線，再加兩個底線，例如 `MAMA_FUFOOD__DATABASE_URL`。App 不自己讀 `os.environ`，只從 `create_app(settings)` 拿到屬於自己的那一組。
 
-- app 裡的 import 一律用相對路徑（`from . import db`）或 `apps.<套件>.…`，不能寫裸的 `import db`、`import config`：在同一個行程裡，兩個 app 的同名模組會互相蓋掉。
-- app 不讀 `os.environ`／`os.getenv`，也不呼叫 `load_dotenv`。設定只從 `create_app(settings)` 拿到的 `AppSettings` 讀，環境變數都有前綴（例如 `MAMA_FUFOOD__DATABASE_URL`）。
-- app 不 import 別的 app。`shared/` 不 import 任何 app、不讀環境變數、模組層不放可變的狀態。
+**寫錯就起不來，不猜。** 下面這些情況服務直接啟動失敗，不會猜一個值繼續跑：沒有前綴的 `DATABASE_URL` 這類變數、前綴對不上任何 App（例如打錯字）、兩個 App 指到同一個資料庫或同一把 session 秘密、值被引號包住。猜錯的代價是一個 App 讀到另一個 App 的資料。在 Render 上，新版起不來時會繼續跑舊版。錯誤訊息只寫變數名稱，不寫值。
 
-測試抓不到的：
+### 同一個行程裡的隔離
 
-- import 與 `create_app()` 期間不開執行緒、不對外連線、不連資料庫。背景工作在第一個請求時（`before_request`）才開始。`create_app` 在 app 的載入鎖裡跑，卡住會讓這個 app 的所有請求排隊。
-- 對外連線一律設逾時。所有 app 共用 16 條執行緒，一個卡住的連線就佔走一條。
-- 只能一個 worker（記憶體裡的每日上限與快取）。
-- 所有 app 在同一個行程、同一份環境變數裡：任何一個 app 或它用的套件能執行任意程式，就讀得到每個 app 的秘密。這是刻意的取捨：要隔離就得拆成好幾個服務，超出免費方案。所以加進來的 app 和套件，要用「它出事等於全部出事」的標準看。
-- 不印、不記秘密與使用者寫的內容；錯誤 log 只記例外的型別與位置。不保存 IP（gunicorn 的 access log 在 `router/root.py` 關掉）。
-- 回應格式一律 `{"error": 給人看的訊息, "code": 代碼}`（`shared.flask_app.new_app` 已經統一）。
-- 程式、註解、測試、README 與提交訊息只寫跟程式有關的內容與技術理由。
+- **模組不互相蓋掉。** App 裡的 import 一律用相對路徑或 `apps.<套件>.…`；兩個 App 都有 `db.py` 時，裸的 `import db` 會讓其中一個拿到另一個的模組。測試會檢查這點。
+- **App 之間不互相 import**，`shared/` 也不 import 任何 App、不讀環境變數、模組層不放可變的狀態。
+- **秘密沒有隔離，這是刻意的取捨。** 所有 App 在同一個行程、同一份環境變數裡，任何一個 App 或它用的套件能執行任意程式，就讀得到每個 App 的秘密。要隔離就得拆成好幾個服務，超出免費方案。所以加進來的 App 與套件，都用「它出事等於全部出事」的標準看。
+- **共用 16 條執行緒。** 一個卡住的對外連線就佔走一條，所以對外連線一律設逾時；App 載入時不開執行緒、不連資料庫。
+- **只能一個 worker。** 每日次數上限與快取記在行程的記憶體裡，開兩個 worker 就會各算各的。
 
-## 加入一個新的 app
+### 不記的東西
 
-1. **名字**：用 App 的完整名稱，網址前綴與環境變數前綴都由它決定：`mama-fufood` → `/mama-fufood`、`MAMA_FUFOOD__…`。Python 套件名稱不能有連字號，所以資料夾用底線：`Mount("mama-fufood", "apps.mama_fufood.app:create_app")`。
-2. **程式**放到 `apps/<套件>/`，import 全部改成相對路徑。
-3. **設定**：仿照 `apps/all_mo_diary/config.py`，寫一個 frozen dataclass，用 `from_settings(settings)` 讀值，在 `create_app` 裡 `set_current`。不要在程式裡寫死預設值（client ID、試算表 ID、來源網域）。秘密欄位加 `repr=False`。秘密與每個 app 各一份的設定名稱，加進 `router/settings.py` 的 `PER_APP_KEYS`。
-4. **改用 `shared/`**：參考 `apps/all_mo_diary/auth.py`、`db.py`、`cache.py`、`app.py`。已經發出去的 token 要繼續有效時，`prefix`、`purpose`、資料表名稱、`schema_lock` 都要沿用原本的值，秘密也要同一個。
-5. **create_app(settings)**：用 `shared.flask_app.new_app` 建 app；要跨來源就用 `allow_cors`，來源從設定讀。不要自己定義 `/health`，那是整台的保活。要有自己的 `/ready` 可以，但不能碰資料庫。
-6. **定時的背景工作**：保活只打 router 的 `/health`，不會觸發 app 的 `before_request`。需要定時跑的工作，app 自己開一個 `GET /<app>/warm`：請求本身不碰資料庫、不對外連線，只回報狀態，靠它觸發 `before_request`；在 `before_request` 裡用時間間隔加上 non-blocking lock，保證同時間只有一條背景執行緒，再用外部排程定時打它。別人也打得到這個網址，所以頻率的上限要由間隔本身保證。
-7. **測試**放在 `tests/<套件>/`，有自己的 `conftest.py`；要資料庫就用 `empty_database` fixture。
-8. **套件**：缺的加進 `requirements.txt`，用 PyPI 最新正式版，旁邊寫用途。
-9. **推之前**：`git pull --rebase`，然後跑**全部**的測試（見「本機」）。推到 main 就會部署整個服務。
-10. **切換**：在 Render 設好 `<APP>__…` 環境變數 → 確認 `/ready` 裡這個 app 是 `loaded: true` → 換用戶端的網址 → 確認沒問題後才關舊服務。資料庫要跟 Render 同一區（新加坡）。
+不印、不記秘密與使用者寫的內容；錯誤 log 只記例外的型別與位置。不保存 IP（gunicorn 的 access log 關掉）。回應格式統一是 `{"error": 給人看的訊息, "code": 代碼}`。
 
-## 本機
+### 檔案結構
+
+見上面「系統架構」。套件版本：直接相依寫在 `requirements.in`、`requirements-dev.in`；`requirements.txt`、`requirements-dev.txt` 是產生出來的，每個間接相依都釘版本、附雜湊。
+
+### 已知限制
+
+- 秘密在 App 之間沒有隔離（見上）。
+- 只能一個 worker、16 條執行緒，所有 App 共用。
+- 推到 `main` 就會部署整個服務，所有 App 一起重啟。
+- Render 免費方案閒置會休眠，第一個請求要等服務醒來；需要即時回應的 App 要另外保活。
+
+---
+
+# 架設 SOP / Setup Guide
+
+## Part A. 本機開發
+
+### 1. 準備工具
+
+- Python：版本寫在 `.python-version`，本機與 Render 用同一個。
+- PostgreSQL 18（跟 Neon 同一個主版本），macOS 用 `brew install postgresql@18`。只有要跑資料庫相關的測試才需要。
+- [uv](https://docs.astral.sh/uv/)：只有要重新產生鎖定檔時才需要。
+
+### 2. 建虛擬環境、裝套件
+
+虛擬環境是這個專案專用的 Python 套件資料夾（`.venv/`），不會影響電腦上其他專案。
 
 ```bash
-python3.15 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
-tools/local_db.sh start                       # 本機 Postgres 18（port 5434）
-.venv/bin/python -m router.root                # http://localhost:5010
+python3.15 -m venv .venv
+.venv/bin/pip install -r requirements-dev.txt
+```
+
+### 3. 本機設定
+
+設定寫在 `router-backend/.env`（不進版本控制）。格式跟 Render 上的環境變數一樣，每個變數都要有 App 的前綴，例如：
+
+```
+ALL_MO_DIARY__DATABASE_URL=postgresql://postgres@localhost:5434/amd_dev
+```
+
+每個 App 需要哪些變數，見各自專案的 README。
+
+### 4. 本機資料庫與服務
+
+```bash
+tools/local_db.sh start              # 在 .localdb/ 開一個 Postgres 18（port 5434），第一次會建好 amd_dev、amd_test
+.venv/bin/python -m router.root      # 服務開在 http://localhost:5010
+```
+
+`tools/local_db.sh stop` 停掉資料庫。它不是系統服務，電腦重開後要再 `start` 一次。
+
+### 5. 跑測試
+
+```bash
 TEST_DATABASE_URL=postgresql://postgres@localhost:5434/amd_test .venv/bin/python -m pytest
 ```
 
-測試開始前會清空測試資料庫的整個 public schema。兩個人（或兩個視窗）同時跑測試時，各用自己的資料庫（例如 `createdb -h localhost -p 5434 -U postgres mytest`），`TEST_DATABASE_URL` 指向它。
+- 沒設 `TEST_DATABASE_URL` 時，需要資料庫的測試會略過，其他照跑。
+- 測試開始前會清空測試資料庫的整個 public schema。兩個視窗同時跑時，各用自己的資料庫（`createdb -h localhost -p 5434 -U postgres mytest`），`TEST_DATABASE_URL` 指向它。
 
-本機設定寫在 `router-backend/.env`（不進版本控制），變數名稱一樣要有前綴。
+### 6. 更新套件
 
-### 套件版本
-
-直接相依寫在 `requirements.in`、`requirements-dev.in`。`requirements.txt`、`requirements-dev.txt` 是產生出來的：每個間接相依都釘版本、附雜湊，不要手改。檔案裡有雜湊時，pip 會自動要求每個套件都比對雜湊，Render 照常 `pip install -r requirements.txt` 就好。改了 `.in` 之後重新產生（[uv](https://docs.astral.sh/uv/)）：
+改了 `requirements.in` 或 `requirements-dev.in` 之後，重新產生鎖定檔：
 
 ```bash
 uv pip compile requirements.in --generate-hashes --python-version 3.15 --no-header --annotation-style line -o requirements.txt
 uv pip compile requirements-dev.in --generate-hashes --python-version 3.15 --no-header --annotation-style line -o requirements-dev.txt
 ```
 
-## 部署
+檔案裡有雜湊時，pip 會要求每個套件都比對雜湊，Render 照常 `pip install -r requirements.txt` 就好。
 
-Render Web Service，start command：`gunicorn wsgi:app --workers 1 --threads 16 --timeout 120`。推到 main 就會部署。設定檢查不過時新版起不來，Render 繼續跑舊版。這個服務要單獨放在一個 Render workspace：750 小時的額度是整個 workspace 共用的。
+## Part B. 部署到 Render
+
+1. 到 [Render](https://dashboard.render.com/) 按 **New → Web Service**，選這個 repo。這個服務要單獨放在一個 workspace：免費方案的 750 小時是整個 workspace 共用的。
+2. **Region** 選 Singapore（跟 Neon 的資料庫同一區），**Instance Type** 選 Free。
+3. **Build Command**：`pip install -r requirements.txt`。Python 版本會從 `.python-version` 讀。
+4. **Start Command**：`gunicorn wsgi:app --workers 1 --threads 16 --timeout 120`。只能一個 worker（見專案報告）。
+5. **Health Check Path**：`/health`。
+6. **Environment**：照各 App 專案 README 的環境變數表填，每個都帶 App 的前綴。
+7. 推到 `main` 就會自動部署。設定檢查不過時，新版起不來，Render 繼續跑舊版。
+8. 確認：
+
+   ```bash
+   curl https://<服務網址>/health    # {"commit": "...", "ok": true}
+   curl https://<服務網址>/ready     # 每個 App 都要是 loaded: true
+   ```
+
+## Part C. 環境變數總覽
+
+每個變數都要加上 App 的前綴（`ALL_MO_DIARY__`、`MAMA_FUFOOD__`、`MAMA_STOCKER__`、`FIRELESS_WAR__` 這種形式，見上面的規則）。各變數的意思與是否必填，見各 App 專案的 README。
+
+| App | 用到的變數 |
+|---|---|
+| all-mo-diary | `DATABASE_URL`、`GOOGLE_CLIENT_ID`、`SESSION_SECRET`、`ALLOWED_ORIGINS`、`FIRST_ADMIN_EMAIL`、`GITHUB_TOKEN`、`FONTS_REPO`，以及幾個選填的上限與逾時 |
+| mama-fufood | `DATABASE_URL`、`GOOGLE_CLIENT_ID`、`SESSION_SECRET`、`ALLOWED_ORIGINS`、`FIRST_ADMIN_EMAIL`，以及幾個選填的上限與逾時 |
+| mama-stocker | `DATABASE_URL`、`LINE_CHANNEL_SECRET`、`LINE_CHANNEL_ACCESS_TOKEN`、選填的 `DRY_RUN_KEY` 與逾時 |
+| fireless-war | `GOOGLE_CLIENT_ID`、`PERMITTED_USERS`、`SERVICE_ACCOUNT_JSON`、`DRIVE_FOLDER_ID`、`APPS_SCRIPT_URL`、`APPS_SCRIPT_SECRET`、`ALLOWED_ORIGINS`、選填的 `SPREADSHEET_ID` |
+
+`DATABASE_URL` 與 `SESSION_SECRET` 每個 App 都必須不同，相同的話服務起不來。
+
+---
+
+# English
+
+## router-backend — one backend service shared by several apps
+
+A Flask service on Render that runs the backends of several apps in one process, each under its own URL prefix. This document has two independent parts; read whichever you need:
+
+- **[Project Report](#project-report)**: how the service is split between apps, what they share, and why it is designed this way
+- **[Setup Guide](#setup-guide)**: running it locally, running the tests, and deploying to Render
+
+The two parts are deliberately separate; the report is background, the guide is the manual.
+
+---
+
+## Project Report
+
+### What This Is
+
+Several personal projects each need a small backend, but Render's free hours are shared by the whole workspace, so one service per project would use them up quickly. They are combined into one service:
+
+```
+https://router-backend-3hl2.onrender.com
+  /health            keep-alive; loads no app and never touches a database
+  /ready             whether each app loads (no database)
+  /all-mo-diary/...  all-mo-diary (apps/all_mo_diary)
+  /mama-fufood/...   mama-fufood (apps/mama_fufood)
+  /mama-stocker/...  mama-stocker, a LINE stock-info bot (apps/mama_stocker)
+  /fireless-war/...  fireless-war (apps/fireless_war)
+```
+
+Each app's API, data and go-live steps are in its own project's README.
+
+### Architecture
+
+```
+wsgi.py               gunicorn entry point
+router/
+  root.py             MOUNTS (which apps exist), /health, /ready
+  dispatcher.py       loads each app lazily; a failed load answers 503 on that prefix only
+  settings.py         reads <APP>__-prefixed environment variables; a wrong setting stops the service
+shared/               security mechanisms and infrastructure shared by the apps (next section)
+apps/<package>/       one package per app; the entry point is create_app(settings)
+tests/                tests for router and shared; tests/<package>/ holds each app's own
+```
+
+**One broken app does not take the others down.** Each app is loaded on its first request; if loading fails, only that prefix answers 503 and the others keep working. `/health` loads no app, so keep-alive never fails because of one app's problem.
+
+### Shared Code (`shared/`)
+
+APIs differ per app and stay in each app; security mechanisms and infrastructure that are not part of an API are written once:
+
+| Module | What it does |
+|---|---|
+| `google_auth` | Verifies Google ID tokens: shape and `kid` checked first, Google's keys cached, 10 s timeout on fetching them; "invalid" returns None, "Google unreachable" raises `VerificationUnavailable` (answered 503, no sign-out) |
+| `app_pass` | Each app's own stateless sign-in pass (HMAC, 180 days, renewed after 30) |
+| `admin_auth` | Admin dashboards: sessions (only the token's SHA-256 is stored, sliding expiry), the admin list, the `require_admin` gate |
+| `audit_log` | The admin dashboards' audit log: every write and every refused request, without contents or IPs |
+| `database` | One connection per use, two caps (per app and per process), timeouts, tables created once under an advisory lock |
+| `payload` | Request size limit and a gzip decompression limit (against compression bombs) |
+| `quota` | Per-person daily counts (in memory, Taipei time) |
+| `rejections` | Refused requests are only counted, summarised in one line per minute |
+| `snapshot_cache` | In-memory copy of public data so hot paths skip the database |
+| `flask_app` | `new_app`: uniform JSON errors and size limit; `allow_cors`: exact origins only |
+| `timeutil`, `textutil` | Current time, Taipei's "today", version stamps; grapheme counting |
+
+Code only one app needs stays in that app, even when it is security-related (for example LINE webhook signatures); it moves into `shared/` once a second app needs it. A change in `shared/` affects every app at once.
+
+### Settings: one prefix per app
+
+All apps share one set of environment variables, so every variable carries its app's prefix: the app name upper-cased, hyphens turned into underscores, followed by two underscores, e.g. `MAMA_FUFOOD__DATABASE_URL`. Apps never read `os.environ` themselves; they get only their own set from `create_app(settings)`.
+
+**A mistake stops the service instead of being guessed around.** The service refuses to start on: a variable such as `DATABASE_URL` without a prefix, a prefix that matches no app (a typo, say), two apps pointing at the same database or the same session secret, or a value wrapped in quotes. A wrong guess would mean one app reading another app's data. On Render, a version that fails to start leaves the previous one running. Error messages name the variable, never its value.
+
+### Isolation inside one process
+
+- **Modules don't overwrite each other.** Imports inside an app are relative or `apps.<package>.…`; with two apps each having a `db.py`, a bare `import db` would hand one app the other's module. Tests check this.
+- **Apps never import each other**, and `shared/` imports no app, reads no environment variables and keeps no mutable state at module level.
+- **Secrets are not isolated; this is a deliberate trade-off.** All apps share one process and one set of environment variables, so any app or library that can run arbitrary code can read every app's secrets. Isolation would mean several services, beyond the free plan. Every app and library added is therefore judged as "if it goes wrong, everything does".
+- **16 shared threads.** A stuck outside call holds one, so every outside call has a timeout, and apps start no threads and open no database connections while loading.
+- **A single worker only.** Daily limits and caches live in process memory; two workers would each keep their own.
+
+### What is never logged
+
+Secrets and user-written content are never printed or logged; error logs record only the exception type and location. IPs are not kept (gunicorn's access log is off). Responses always use `{"error": message for people, "code": code}`.
+
+### File Structure
+
+See "Architecture" above. Package versions: direct dependencies are in `requirements.in` and `requirements-dev.in`; `requirements.txt` and `requirements-dev.txt` are generated, with every transitive dependency pinned and hashed.
+
+### Known Limitations
+
+- Secrets are not isolated between apps (see above).
+- One worker and 16 threads, shared by every app.
+- Pushing to `main` deploys the whole service and restarts every app.
+- Render's free plan sleeps when idle, so the first request waits for the service to wake; apps that must answer promptly need their own keep-alive.
+
+---
+
+# Setup Guide
+
+## Part A. Local development
+
+### 1. Tools
+
+- Python: the version is in `.python-version`; use the same one locally and on Render.
+- PostgreSQL 18 (the same major version as Neon); on macOS `brew install postgresql@18`. Only needed for the database tests.
+- [uv](https://docs.astral.sh/uv/): only needed to regenerate the lock files.
+
+### 2. Virtual environment and packages
+
+A virtual environment is a Python package folder just for this project (`.venv/`); it doesn't affect other projects on the computer.
+
+```bash
+python3.15 -m venv .venv
+.venv/bin/pip install -r requirements-dev.txt
+```
+
+### 3. Local settings
+
+Settings go in `router-backend/.env` (not in version control). The format matches Render's environment variables, and every variable needs its app's prefix, for example:
+
+```
+ALL_MO_DIARY__DATABASE_URL=postgresql://postgres@localhost:5434/amd_dev
+```
+
+Which variables each app needs is in that project's README.
+
+### 4. Local database and service
+
+```bash
+tools/local_db.sh start              # a Postgres 18 in .localdb/ (port 5434); the first run creates amd_dev and amd_test
+.venv/bin/python -m router.root      # the service runs at http://localhost:5010
+```
+
+`tools/local_db.sh stop` stops the database. It is not a system service; after a restart, run `start` again.
+
+### 5. Tests
+
+```bash
+TEST_DATABASE_URL=postgresql://postgres@localhost:5434/amd_test .venv/bin/python -m pytest
+```
+
+- Without `TEST_DATABASE_URL`, the database tests are skipped and the rest still run.
+- The tests empty the test database's whole public schema first. When two windows run tests at once, give each its own database (`createdb -h localhost -p 5434 -U postgres mytest`) and point `TEST_DATABASE_URL` at it.
+
+### 6. Updating packages
+
+After changing `requirements.in` or `requirements-dev.in`, regenerate the lock files:
+
+```bash
+uv pip compile requirements.in --generate-hashes --python-version 3.15 --no-header --annotation-style line -o requirements.txt
+uv pip compile requirements-dev.in --generate-hashes --python-version 3.15 --no-header --annotation-style line -o requirements-dev.txt
+```
+
+With hashes in the file, pip requires every package to match its hash; Render's plain `pip install -r requirements.txt` works as is.
+
+## Part B. Deploying to Render
+
+1. On [Render](https://dashboard.render.com/), click **New → Web Service** and pick this repo. Keep this service in a workspace of its own: the free plan's 750 hours are shared by the whole workspace.
+2. **Region**: Singapore (the same region as the Neon databases); **Instance Type**: Free.
+3. **Build Command**: `pip install -r requirements.txt`. The Python version is read from `.python-version`.
+4. **Start Command**: `gunicorn wsgi:app --workers 1 --threads 16 --timeout 120`. One worker only (see the report).
+5. **Health Check Path**: `/health`.
+6. **Environment**: fill in each app's variables from its project README, each with the app's prefix.
+7. Every push to `main` deploys automatically. If the settings check fails, the new version doesn't start and Render keeps running the old one.
+8. Check:
+
+   ```bash
+   curl https://<service URL>/health    # {"commit": "...", "ok": true}
+   curl https://<service URL>/ready     # every app should show loaded: true
+   ```
+
+## Part C. Environment variables
+
+Every variable needs the app's prefix (`ALL_MO_DIARY__`, `MAMA_FUFOOD__`, `MAMA_STOCKER__`, `FIRELESS_WAR__`, following the rule above). What each variable means and whether it is required is in each app's project README.
+
+| App | Variables it uses |
+|---|---|
+| all-mo-diary | `DATABASE_URL`, `GOOGLE_CLIENT_ID`, `SESSION_SECRET`, `ALLOWED_ORIGINS`, `FIRST_ADMIN_EMAIL`, `GITHUB_TOKEN`, `FONTS_REPO`, plus some optional limits and timeouts |
+| mama-fufood | `DATABASE_URL`, `GOOGLE_CLIENT_ID`, `SESSION_SECRET`, `ALLOWED_ORIGINS`, `FIRST_ADMIN_EMAIL`, plus some optional limits and timeouts |
+| mama-stocker | `DATABASE_URL`, `LINE_CHANNEL_SECRET`, `LINE_CHANNEL_ACCESS_TOKEN`, optional `DRY_RUN_KEY` and timeouts |
+| fireless-war | `GOOGLE_CLIENT_ID`, `PERMITTED_USERS`, `SERVICE_ACCOUNT_JSON`, `DRIVE_FOLDER_ID`, `APPS_SCRIPT_URL`, `APPS_SCRIPT_SECRET`, `ALLOWED_ORIGINS`, optional `SPREADSHEET_ID` |
+
+`DATABASE_URL` and `SESSION_SECRET` must differ between apps; if two match, the service won't start.
