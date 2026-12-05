@@ -4,6 +4,8 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 .localdb/
-# Notes for local development tools; they never go into this repository.
+
+# Claude Code 的本機檔案，不進版控。
 CLAUDE.md
+CLAUDE.local.md
 .claude/
