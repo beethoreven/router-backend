@@ -233,14 +233,14 @@ def test_round_reads_one_batch_from_the_given_sheet(client, monkeypatch):
     assert body["hot_business"] == "drug"
 
 
-def test_round_without_a_sheet_id_uses_the_configured_one_or_fails_clearly(make_client, monkeypatch):
-    seen = []
-    monkeypatch.setattr(google_access, "sheet_batch_read", lambda ranges, sid: seen.append(sid) or _sheet([]))
-    resp = make_client().get(f"{P}/round?day=1st&type=Morning", headers=GM)
-    assert resp.status_code == 400 and resp.get_json()["code"] == "missing_param"
-    client = make_client({**ENV, "FIRELESS_WAR__SPREADSHEET_ID": "fallback-sheet"})
-    assert client.get(f"{P}/round?day=1st&type=Morning", headers=GM).status_code == 200
-    assert seen == ["fallback-sheet"]
+def test_round_without_a_sheet_id_fails_clearly(client, monkeypatch):
+    touched = []
+    monkeypatch.setattr(google_access, "spreadsheet_title", lambda sid: touched.append(sid) or DEMO_TITLE)
+    monkeypatch.setattr(google_access, "sheet_batch_read", lambda ranges, sid: touched.append(sid) or _sheet([]))
+    for path, headers in (("/round", GM), ("/demo-round", STRANGER)):
+        resp = client.get(f"{P}{path}?day=1st&type=Morning", headers=headers)
+        assert resp.status_code == 400 and resp.get_json()["code"] == "missing_param", path
+    assert touched == []
 
 
 def test_round_bad_params_and_bad_cells(client, monkeypatch):
@@ -277,16 +277,6 @@ def test_demo_round_reads_only_demo_session_files(client, monkeypatch, title, st
         assert resp.get_json()["code"] == "not_demo_file" and reads == []
     # A GM's /round is unchanged: it reads whatever session file it is given.
     assert client.get(f"{P}/round?day=1st&type=Morning&spreadsheet_id=other-sheet", headers=GM).status_code == 200
-
-
-def test_demo_round_never_falls_back_to_the_configured_sheet(make_client, monkeypatch):
-    touched = []
-    monkeypatch.setattr(google_access, "spreadsheet_title", lambda sid: touched.append(sid) or DEMO_TITLE)
-    monkeypatch.setattr(google_access, "sheet_batch_read", lambda ranges, sid: touched.append(sid) or _sheet([]))
-    client = make_client({**ENV, "FIRELESS_WAR__SPREADSHEET_ID": "production-sheet"})
-    resp = client.get(f"{P}/demo-round?day=1st&type=Morning", headers=STRANGER)
-    assert resp.status_code == 400 and resp.get_json()["code"] == "missing_param"
-    assert touched == []
 
 
 @pytest.mark.parametrize("sheet_id", ["a/b", "../x", "a?alt=media", "a b", "a%2Fb", "x" * 129, "abc\n"])

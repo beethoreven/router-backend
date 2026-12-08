@@ -8,7 +8,6 @@
     FIRELESS_WAR__APPS_SCRIPT_SECRET      must equal the SECRET script property of the Apps Script project
                                           (code: apps_script/Code.gs in the fireless-war repo)
     FIRELESS_WAR__ALLOWED_ORIGINS         exact web origins, e.g. https://fireless-war.github.io
-    FIRELESS_WAR__SPREADSHEET_ID          optional: sheet /round reads when no spreadsheet_id is passed
 
 No defaults are written here: a missing required value makes every request answer 503 not_configured
 (see app.py) instead of quietly using a value baked into the code.
@@ -48,7 +47,6 @@ class FirelessWarConfig:
     apps_script_url: str = field(default="", repr=False)
     apps_script_secret: str = field(default="", repr=False)
     allowed_origins: tuple[str, ...] = ()
-    spreadsheet_id: str = ""
 
     @classmethod
     def from_settings(cls, s: AppSettings) -> "FirelessWarConfig":
@@ -61,7 +59,6 @@ class FirelessWarConfig:
             apps_script_url=s.text("APPS_SCRIPT_URL"),
             apps_script_secret=s.text("APPS_SCRIPT_SECRET"),
             allowed_origins=s.origins(),
-            spreadsheet_id=s.text("SPREADSHEET_ID"),
         )
 
     def missing(self) -> list[str]:

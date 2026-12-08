@@ -128,9 +128,9 @@ def register(app: Flask, limiter: Limiter) -> None:
         day, type_ = request.args.get("day"), request.args.get("type")
         if not day or not type_:
             return _error(400, "missing_param", msgs["missing_round"])
-        # The demo reads only a session file /demo-record gave it: no fallback to the configured sheet,
-        # and the file's name must mark it as a demo copy (checked below).
-        spreadsheet_id = request.args.get("spreadsheet_id") or ("" if demo else config.get().spreadsheet_id)
+        # The demo reads only a session file /demo-record gave it: the file's name must mark it as a demo
+        # copy (checked below).
+        spreadsheet_id = request.args.get("spreadsheet_id")
         if not spreadsheet_id:
             return _error(400, "missing_param", msgs["missing_sheet"])
         if not google_access.is_valid_spreadsheet_id(spreadsheet_id):
