@@ -3,6 +3,7 @@
 用到的 SKU（每月免費額度見 docs/SPEC_DRAFT.md 2.6）：
 - searchNearby、searchText：SEARCH_FIELDS 裡最貴的是 Pro（displayName、primaryType…），不要求營業時間
   這類 Enterprise 欄位。
+- find_ids（searchText，field mask 只有 places.id）：Text Search Essentials (IDs Only)，不限次數、免費。
 - autocomplete：Autocomplete Requests；接著用同一個 session token 呼叫 resolve 時，整段算一次 session。
 - resolve（Place Details）：只要 location、shortFormattedAddress、formattedAddress，都是 Essentials。
 
@@ -137,6 +138,17 @@ def text_search(query: str, lat: float, lng: float, radius_m: float, *, deadline
         "textQuery": query, "pageSize": MAX_RESULTS, "locationBias": _circle(lat, lng, radius_m),
         "languageCode": LANGUAGE, "regionCode": REGION})
     return _places(data)
+
+
+def find_ids(query: str, lat: float, lng: float, radius_m: float = 300, *, deadline: Deadline) -> list[str]:
+    """Text Search（IDs Only，免費）：只要 place_id，用來幫開放資料的地點找到 Google 上的同一個地點。"""
+    data = call("POST", TEXT_URL, field_mask="places.id", deadline=deadline, body={
+        "textQuery": query, "pageSize": 3, "locationBias": _circle(lat, lng, radius_m),
+        "languageCode": LANGUAGE, "regionCode": REGION})
+    items = data.get("places") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return []
+    return [i["id"] for i in items if isinstance(i, dict) and isinstance(i.get("id"), str) and i["id"]]
 
 
 def autocomplete(text: str, session_token: str, *, deadline: Deadline) -> list[dict]:

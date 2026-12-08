@@ -105,3 +105,39 @@ def test_infeasible_pin_reports_only_the_pin_and_offers_replan(google):  # noqa:
 
 def planner_plan(keys, pin=None):
     return plan_mod.plan(snapshot(), request(keys, modes=("drive", "walk"), pin=pin), now=NOW)
+
+
+def _hours_place(google, pid, lat, lng, name="華山公園"):
+    from tests.way_for_fun.conftest import place_json
+    google.text = [{"id": pid}]
+    google.details[pid] = dict(place_json(pid, name, lat, lng), regularOpeningHours={"periods": [
+        {"open": {"day": d, "hour": 10}, "close": {"day": d, "hour": 16}} for d in range(7)]})
+
+
+def test_open_data_place_without_hours_uses_google_hours_when_it_matches(google):  # noqa: F811
+    _hours_place(google, "ChIJhuashan", 25.0442, 121.5294)
+    result = plan_mod.plan(snapshot(), request(["od:3"]), now=NOW)
+    assert result["status"] == "ok", result.get("message")
+    stop = next(i for i in result["timeline"] if i["type"] == "stop")
+    assert stop["key"] == "od:3" and stop["hours"] == [["10:00", "16:00"]] and stop["google_content"]
+    assert not stop["hours_assumed"]
+    search_calls = google.urls(":searchText")
+    assert search_calls and all(
+        v == "places.id" for c in search_calls for k, v in c["headers"].items() if k.lower() == "x-goog-fieldmask")
+    # 營業時間已知的開放資料地點（動物園）不查 Google
+    google.calls.clear()
+    plan_mod.plan(snapshot(), request(["od:2"]), now=NOW)
+    assert not google.urls(":searchText") and not google.urls("/v1/places/")
+
+
+def test_open_data_place_keeps_assumed_hours_when_google_finds_something_else(google):  # noqa: F811
+    _hours_place(google, "ChIJfar", 25.1000, 121.6000)          # 太遠
+    far = plan_mod.plan(snapshot(), request(["od:3"]), now=NOW)
+    stop = next(i for i in far["timeline"] if i["type"] == "stop")
+    assert stop["hours_assumed"] and not stop["google_content"]
+    _hours_place(google, "ChIJother", 25.0442, 121.5294, name="某某停車場")   # 名稱不像
+    other = plan_mod.plan(snapshot(), request(["od:3"]), now=NOW)
+    assert next(i for i in other["timeline"] if i["type"] == "stop")["hours_assumed"]
+    google.failures[":searchText"] = (500, {"error": {"code": 500, "status": "INTERNAL"}})
+    failed = plan_mod.plan(snapshot(), request(["od:3"]), now=NOW)
+    assert failed["status"] == "ok"

@@ -16,8 +16,8 @@ from datetime import date
 
 from shared.payload import PayloadError
 
-from .. import cache, categories, geo, hours as hours_mod, suitability
-from ..google_maps import details as gdetails
+from .. import cache, categories, geo, hours as hours_mod, names, suitability
+from ..google_maps import details as gdetails, places as gplaces
 from ..google_maps.client import Deadline, GoogleError, parallel
 from ..google_maps.places import PLACE_ID
 from .model import Stop
@@ -161,6 +161,29 @@ def google_hours(category: str, d: gdetails.PlaceDetails, day: date, today: date
     return DayHours(spans, _last_entry(category, spans, None), source, "")
 
 
+MATCH_METERS = 300      # Google 找到的地點離開放資料的座標多遠以內才算同一個
+
+
+def match_google(name: str, address: str, lat: float, lng: float, *, deadline: Deadline
+                 ) -> gdetails.PlaceDetails | None:
+    """開放資料的地點不知道營業時間時：Text Search（IDs Only，免費）找 place_id，再用 Place Details 查營業時間。
+
+    名稱要相近、距離在 300 m 內才採用；比不上、或 Google 出錯就回 None（照樣用類別的假設值，不讓整個行程失敗）。
+    ★ 拿到的內容只在這個請求裡用，不寫回資料庫（Google 條款）。"""
+    try:
+        ids = gplaces.find_ids(f"{name} {address}".strip(), lat, lng, deadline=deadline)
+        if not ids:
+            return None
+        d = gdetails.details(ids[0], deadline=deadline)
+    except GoogleError:
+        return None
+    if d is None or not names.similar_names(name, d.name):
+        return None
+    if geo.distance_m(lat, lng, d.lat, d.lng) > MATCH_METERS:
+        return None
+    return d
+
+
 def build(requests: list[StopRequest], snapshot: dict, months: int, day: date, today: date,
           deadline: Deadline) -> tuple[dict[int, Stop], list[str], dict[int, gdetails.PlaceDetails]]:
     """回傳 ({節點編號: Stop}, 找不到的地點代號, {節點編號: Google 的 Place Details})。
@@ -180,6 +203,20 @@ def build(requests: list[StopRequest], snapshot: dict, months: int, day: date, t
                     continue
                 raise result
             fetched[pid] = result
+    # 開放資料的地點營業時間不明（用假設值）的，找 Google 上的同一個地點補營業時間
+    unknown: dict[str, tuple] = {}
+    for r in requests:
+        place = snapshot["by_id"].get(int(r.key[3:])) if r.key.startswith("od:") else None
+        if place is None or place.lat is None:
+            continue
+        category = place.category if place.category in categories.CATEGORIES else "other"
+        if open_data_hours(category, place.facts, day, public_holiday).source == "assumed":
+            unknown[r.key] = (place.name, place.address or "", place.lat, place.lng)
+    matched: dict[str, gdetails.PlaceDetails | None] = {}
+    if unknown:
+        jobs = [(lambda a=args: match_google(*a, deadline=deadline)) for args in unknown.values()]
+        for key, result in zip(unknown, parallel(jobs, deadline)):
+            matched[key] = None if isinstance(result, GoogleError) else result
     stops: dict[int, Stop] = {}
     missing: list[str] = []
     details_by_index: dict[int, gdetails.PlaceDetails] = {}
@@ -198,6 +235,13 @@ def build(requests: list[StopRequest], snapshot: dict, months: int, day: date, t
             facilities = suitability.facilities_for(category, place.facts)
             name, setting, address = place.name, place.setting or categories.CATEGORIES[category].setting, place.address
             google_id, google_content, maps_url = None, False, _maps_search(name, address, lat, lng)
+            d = matched.get(r.key)
+            if d is not None:
+                gh = google_hours(category, d, day, today)
+                if gh.source != "assumed":
+                    dh, google_id, google_content = gh, d.place_id, True
+                    maps_url = d.maps_uri or _maps_search(name, "", lat, lng, d.place_id)
+                    details_by_index[index] = d
         else:
             d = fetched.get(r.key[2:])
             if d is None:
