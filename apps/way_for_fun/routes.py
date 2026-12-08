@@ -3,6 +3,7 @@
     GET  /ready                  缺哪些設定（只有名稱）、地點快取載入了沒。不碰資料庫。
     GET  /api/meta               類別、年齡段、年齡規則版本、交通方式、資料來源與授權、最後匯入時間。
     POST /api/recommend          推薦（recommend.py）
+    POST /api/plan               排行程（planner/）；排不出來回 200 + status=infeasible，不是錯誤
     POST /api/geo/autocomplete   輸入地址時的建議（只搜台灣）
     POST /api/geo/resolve        選好的地址 → 座標
 
@@ -25,16 +26,19 @@ from shared.payload import PayloadError
 from shared.quota import DailyCounter
 
 from . import age, age_rules, cache, categories, config, db, inputs, modes, recommend, sources
+from .planner import plan as planner, routine as routine_mod, stops as stops_mod
 from .google_maps import places as gplaces
 from .google_maps.client import Deadline, GoogleError
 
 SITE = "global"   # 每日上限是全站共用一個計數（不記 IP）
 
 recommend_quota = DailyCounter(lambda: config.get().recommend_daily_limit)
+plan_quota = DailyCounter(lambda: config.get().plan_daily_limit)
 autocomplete_quota = DailyCounter(lambda: config.get().autocomplete_daily_limit)
 resolve_quota = DailyCounter(lambda: config.get().resolve_daily_limit)
 
 RECOMMEND_PER_MINUTE = "6 per minute"
+PLAN_PER_MINUTE = "6 per minute"
 AUTOCOMPLETE_PER_MINUTE = "60 per minute"
 RESOLVE_PER_MINUTE = "20 per minute"
 
@@ -79,7 +83,8 @@ def register(app: Flask, limiter: Limiter) -> None:
             "rules": age_rules.public_info(),
             "modes": [{"key": m, "label": modes.LABELS[m]} for m in modes.MODES],
             "limits": {"round_trip_minutes": recommend.LIMIT_MINUTES, "max_days_ahead": inputs.MAX_DAYS_AHEAD,
-                       "walk_without_mode_meters": modes.WALK_WITHOUT_MODE_METERS},
+                       "walk_without_mode_meters": modes.WALK_WITHOUT_MODE_METERS,
+                       "max_stops": stops_mod.MAX_STOPS},
         })
 
     @app.post("/api/recommend")
@@ -99,6 +104,31 @@ def register(app: Flask, limiter: Limiter) -> None:
         except GoogleError:
             recommend_quota.give_back(SITE)
             return _google_unavailable()
+
+    @app.post("/api/plan")
+    @limiter.limit(PLAN_PER_MINUTE)
+    def plan_day():
+        data = inputs.body(request, max_bytes=8192)
+        lat, lng = inputs.point(data)
+        months = inputs.months(data)
+        stop_requests = stops_mod.parse(data.get("stops"))
+        req = planner.PlanRequest(
+            months=months, lat=lat, lng=lng, modes=inputs.travel_modes(data), day=inputs.trip_day(data),
+            stops=stop_requests, routine=routine_mod.parse(data.get("routine"), months),
+            pin=planner.parse_pin(data.get("pin"), [r.key for r in stop_requests]))
+        snap = cache.public.ensure_loaded()
+        if snap is None:
+            return _error("地點資料還在載入，請過一分鐘再試", "data_unavailable", 503)
+        if not plan_quota.try_take(SITE):
+            return _quota_exceeded()
+        try:
+            return jsonify(planner.plan(snap, req))
+        except GoogleError:
+            plan_quota.give_back(SITE)
+            return _google_unavailable()
+        except PayloadError:
+            plan_quota.give_back(SITE)
+            raise
 
     @app.post("/api/geo/autocomplete")
     @limiter.limit(AUTOCOMPLETE_PER_MINUTE)
@@ -136,5 +166,5 @@ def register(app: Flask, limiter: Limiter) -> None:
 
 
 def reset_for_tests() -> None:
-    for quota in (recommend_quota, autocomplete_quota, resolve_quota):
+    for quota in (recommend_quota, plan_quota, autocomplete_quota, resolve_quota):
         quota.clear()
