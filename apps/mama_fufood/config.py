@@ -13,7 +13,7 @@ from router.settings import AppSettings
 
 
 @dataclass(frozen=True)
-class FufoodConfig:
+class MamaFufoodConfig:
     # ★ 沒有預設值也沒有備援:沒設就是連不上,不會退回任何本機資料庫。
     database_url: str = field(default="", repr=False)
     # Google Cloud 的「網頁應用程式」用戶端 ID。後台網頁登入用它;App 登入時帶的
@@ -43,7 +43,7 @@ class FufoodConfig:
     start_cache_loader: bool = True
 
     @classmethod
-    def from_settings(cls, s: AppSettings) -> "FufoodConfig":
+    def from_settings(cls, s: AppSettings) -> "MamaFufoodConfig":
         return cls(
             database_url=s.text("DATABASE_URL"),
             google_client_id=s.text("GOOGLE_CLIENT_ID"),
@@ -63,13 +63,13 @@ class FufoodConfig:
         )
 
 
-_current = FufoodConfig()
+_current = MamaFufoodConfig()
 
 
-def set_current(cfg: FufoodConfig) -> None:
+def set_current(cfg: MamaFufoodConfig) -> None:
     global _current
     _current = cfg
 
 
-def get() -> FufoodConfig:
+def get() -> MamaFufoodConfig:
     return _current

@@ -31,7 +31,7 @@ MAX_CONTENT_LENGTH = 9 * 1024 * 1024
 
 
 def create_app(settings: AppSettings):
-    cfg = config.FufoodConfig.from_settings(settings)
+    cfg = config.MamaFufoodConfig.from_settings(settings)
     config.set_current(cfg)
     if not cfg.database_url:
         log.warning("MAMA_FUFOOD__DATABASE_URL is not set: public data can't load and /mama-fufood/ready stays 503")
