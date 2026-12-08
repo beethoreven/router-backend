@@ -30,7 +30,8 @@ from .model import DRIVE, HOME, LIMIT_MINUTES, TRANSIT, WALK, LegTime, Plan, Rou
 from .routine import fmt
 from .verify import Verifier, at, transit_details
 
-MAX_ROUNDS = 3
+MAX_ROUNDS = 5            # 有一段不能用而重新搜尋的輪數
+MAX_RECHECKS = 3          # 同一個行程因為時間移動而重新驗證的次數
 ALTERNATIVES = 2
 WALK_PAIR_STRAIGHT_METERS = 1000
 
@@ -241,43 +242,33 @@ def plan(snapshot: dict, req: PlanRequest, *, now: datetime | None = None) -> di
         notes.append(NOTE_ASSUMED)
 
     verifier = Verifier(points, table, req.day, now, deadline)
+    pin_code = ""
     best, verified, unverified, alternatives = None, {}, False, []
     if all(s.open_today for s in stops.values()):
-        for _ in range(MAX_ROUNDS):
-            if req.pin is not None:
-                key_to_index = {r.key: i for i, r in enumerate(req.stops, start=1)}
-                order = tuple(key_to_index[k] for k in req.pin.order)
-                # 存下來的出門時間早於這次的最早出門（例如今天已經過了那個時間）就延到最早出門（H6）
-                candidate, _code = search_mod.simulate(stops, table, req.routine, limits, order,
-                                                       [list(x) for x in req.pin.legs],
-                                                       max(req.pin.depart, start), weekday=weekday)
-                found = [candidate] if candidate else []
-            else:
-                found = search_mod.search(stops, table, req.routine, limits, weekday=weekday).plans
-            if not found:
-                break
-            top = found[0]
-            try:
-                checked = verifier.check(top)
-            except GoogleError:
-                best, verified, unverified = top, {}, True
-                alternatives = found[1:1 + ALTERNATIVES]
-                break
-            banned = verifier.apply(top, checked)
-            if banned:
-                continue
-            again, _code = search_mod.simulate(stops, table, req.routine, limits, top.order, top.choices(),
-                                               top.depart, weekday=weekday)
-            if again is not None:
-                best, verified = again, checked
-                alternatives = [p for p in found[1:] if p.order != top.order or p.choices() != top.choices()]
-                alternatives = alternatives[:ALTERNATIVES]
-                break
-            if req.pin is not None:
-                break   # 存下來的行程照實際時間排不下去，就是排不出來（不改用別的排法）
+        def candidates() -> list[Plan]:
+            nonlocal pin_code
+            if req.pin is None:
+                return search_mod.search(stops, table, req.routine, limits, weekday=weekday).plans
+            key_to_index = {r.key: i for i, r in enumerate(req.stops, start=1)}
+            order = tuple(key_to_index[k] for k in req.pin.order)
+            # 存下來的出門時間早於這次的最早出門（例如今天已經過了那個時間）就延到最早出門（H6）
+            found, pin_code = search_mod.simulate(stops, table, req.routine, limits, order,
+                                                  [list(x) for x in req.pin.legs], max(req.pin.depart, start),
+                                                  weekday=weekday)
+            return [found] if found else []
+
+        try:
+            best, verified, found, unverified = settle(candidates, verifier, stops, table, req.routine, limits,
+                                                       weekday, pin=req.pin is not None)
+        except GoogleError:
+            # 驗證時 Google 出錯：用估計值回答，並標示「無法確認」
+            found = candidates()
+            best, verified, unverified = (found[0] if found else None), {}, True
+        if best is not None:
+            alternatives = distinct_alternatives(best, found)
     if best is None:
-        return {**base, **infeasible(stops, table, req, limits, weekday, snapshot, today, now, google_details),
-                "notes": notes}
+        return {**base, **infeasible(stops, table, req, limits, weekday, snapshot, today, now, google_details,
+                                     pin_code), "notes": notes, "attribution": [sources.GOOGLE]}
 
     if unverified:
         notes.append(NOTE_UNVERIFIED)
@@ -287,7 +278,7 @@ def plan(snapshot: dict, req: PlanRequest, *, now: datetime | None = None) -> di
         notes.append(NOTE_BUS)
     if alternatives:
         notes.append(NOTE_ESTIMATE_ALT)
-    attribution = [sources.GOOGLE] if any(s.google_content for s in stops.values()) or verified else []
+    attribution = [sources.GOOGLE]   # 交通時間一定來自 Google（Route Matrix 或逐段驗證）
     return {
         **base,
         "status": "ok",
@@ -302,12 +293,94 @@ def plan(snapshot: dict, req: PlanRequest, *, now: datetime | None = None) -> di
     }
 
 
+def settle(candidates, verifier: Verifier, stops, table, routine, limits, weekday, *, pin: bool):
+    """搜尋 → 逐段驗證 → 驗證後的時間寫回 → 重算；直到行程裡每一段都用「它實際的出發時間」驗證過。
+
+    - 某一段不能用（例如只有台鐵）：標成不能用，重新搜尋（最多 MAX_ROUNDS 輪）。
+    - 重算後後面的段落時間移動了：用新的出發時間再驗證那幾段（Verifier 依 15 分一格快取，沒變的不再呼叫）。
+    - 照驗證後的時間排不下去：重新搜尋（時間表已經更新）。
+    - pin：不改順序和交通方式，排不下去就是排不出來。
+    輪數用完時再搜尋一次（時間表已排除不能用的段落）：搜尋到的行程如果每一段都已經驗證過就採用；
+    都沒有驗證完時，採用第一名但標示「無法確認」，不因為驗證輪數用完就說排不出來。
+    回傳 (行程或 None, 驗證結果, 最後一次的候選清單, 是否沒驗證完)。Google 出錯時丟 GoogleError。
+    """
+    found: list[Plan] = []
+    for _ in range(MAX_ROUNDS):
+        found = candidates()
+        if not found:
+            return None, {}, found, False
+        plan = found[0]
+        for _ in range(MAX_RECHECKS):
+            checked = verifier.check(plan)
+            if verifier.apply(plan, checked):
+                plan = None          # 有一段不能用：重新搜尋
+                break
+            again, _code = search_mod.simulate(stops, table, routine, limits, plan.order, plan.choices(),
+                                               plan.depart, weekday=weekday)
+            if again is None:
+                plan = None          # 照實際時間排不下去：重新搜尋
+                break
+            if verifier.covered(again):
+                return again, verifier.check(again), found, False
+            plan = again
+        if pin:
+            if plan is None:
+                return None, {}, found, False
+            return plan, {}, found, True     # 時間一直移動、沒驗證完：用估計值並標示
+        if plan is not None:
+            return plan, {}, found, True
+    found = candidates()
+    for plan in found:
+        if verifier.covered(plan):
+            again, _code = search_mod.simulate(stops, table, routine, limits, plan.order, plan.choices(),
+                                               plan.depart, weekday=weekday)
+            if again is not None and verifier.covered(again):
+                return again, verifier.check(again), found, False
+    if found:
+        return found[0], {}, found, True
+    return None, {}, found, False
+
+
+def distinct_alternatives(best: Plan, found: list[Plan]) -> list[Plan]:
+    """其他方案：順序或交通方式不同的才算（只差出門時間的不重複列）。"""
+    seen = {(best.order, tuple(map(tuple, best.choices())))}
+    out = []
+    for p in found:
+        key = (p.order, tuple(map(tuple, p.choices())))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
+        if len(out) == ALTERNATIVES:
+            break
+    return out
+
+
 def snapshot_holiday(snapshot: dict, day: date) -> bool:
     entry = snapshot["holidays"].get(day)
     return bool(entry and entry[0])
 
 
-def infeasible(stops, table, req: PlanRequest, limits, weekday, snapshot, today, now, google_details) -> dict:
+PIN_REASONS = {
+    "MODE_UNREACHABLE": "存下來的交通方式這次走不通（例如某一段找不到只用勾選方式的路線）",
+    "TOTAL_TRAVEL_OVER_LIMIT": "照存下來的排法，這次的交通時間超過 4 小時",
+    "HOME_TOO_LATE": "照存下來的排法，這次會比最晚到家時間晚",
+    "LAST_ENTRY_MISSED": "照存下來的排法，這次趕不上某個地點的最後入場",
+    "STAY_TOO_SHORT": "照存下來的排法，這次在某個地點停留不到最短時間",
+    "SESSION_CONFLICT": "照存下來的排法，這次趕不上預約的場次",
+    "CLOSED_ON_DATE": "有地點這天沒有營業",
+}
+
+
+def infeasible(stops, table, req: PlanRequest, limits, weekday, snapshot, today, now, google_details,
+               pin_code: str = "") -> dict:
+    if req.pin is not None and all(s.open_today for s in stops.values()):
+        # 存下來的排法排不進去：說明原因、請使用者重新排（重新排會用新的搜尋），不給拿掉地點之類的建議
+        detail = PIN_REASONS.get(pin_code, "照存下來的順序和交通方式，這次排不進去")
+        reasons = [diagnose._r("PIN_NOT_FEASIBLE", [], detail)]
+        sugg = [{"action": "replan", "places": [], "result": {}, "message": "按「重新排」用這次的交通狀況重新安排"}]
+        return {"status": "infeasible", "reasons": reasons, "suggestions": sugg,
+                "message": diagnose.headline(table, reasons, sugg)}
     reasons = diagnose.per_stop(stops, table, req.routine, limits)
     blocking = {"CLOSED_ON_DATE", "MODE_UNREACHABLE", "SINGLE_ROUNDTRIP_OVER_LIMIT"}
     if not any(r["code"] in blocking for r in reasons):
@@ -321,8 +394,6 @@ def infeasible(stops, table, req: PlanRequest, limits, weekday, snapshot, today,
     if not reasons:
         reasons.append(diagnose._r("NO_FEASIBLE_PLAN", [],
                                    "找不到同時符合交通方式、營業時間、交通上限和到家時間的排法"))
-    if req.pin is not None:
-        reasons.insert(0, diagnose._r("PIN_NOT_FEASIBLE", [], "照存下來的順序和交通方式排不進去，可以按「重新排」"))
     return {"status": "infeasible", "reasons": reasons, "suggestions": sugg,
             "message": diagnose.headline(table, reasons, sugg)}
 

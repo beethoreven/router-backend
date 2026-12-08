@@ -138,9 +138,17 @@ def overall(stops: dict[int, Stop], table: TravelTable, routine: Routine, limits
     loose = relaxed(limits, travel=10 ** 6, latest_home=24 * 60 - 1)
     found = search(stops, table, routine, loose, weekday=weekday).plans
     if not found:
-        # 連交通上限、到家時間都放掉還是排不出來：看是營業時間的問題，還是地點之間根本串不起來
+        shortest = search(stops, table, routine, relaxed(loose, min_stay_only=True), weekday=weekday).plans
+        if shortest:
+            # 照想停留的時間排不進營業時間，但縮短停留就排得進去（建議裡會有「停留縮到最短」）
+            reasons.append(_r("STAY_TOO_SHORT", [s.key for s in stops.values()],
+                              "照想停留的時間，營業時間內放不下每個地點；縮短停留時間就排得進去"))
+            found = shortest
+    if not found:
+        # 連交通上限、到家時間都放掉、停留縮到最短還是排不出來：看是營業時間的問題，還是地點之間根本串不起來
         all_day = {i: replace(s, spans=((0, 24 * 60),), last_entry=None, booked=None) for i, s in stops.items()}
-        if search(all_day, table, routine, relaxed(loose, earliest_depart=0), weekday=weekday).plans:
+        if search(all_day, table, routine, relaxed(loose, earliest_depart=0, min_stay_only=True),
+                  weekday=weekday).plans:
             reasons.append(_r("STAY_TOO_SHORT", [s.key for s in stops.values()],
                               "營業時間內放不下每個地點的停留時間（就算縮到最短也一樣）"))
         else:

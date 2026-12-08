@@ -30,7 +30,6 @@ from . import routine as routine_mod
 
 COARSE_STEP = 60
 REFINE_STEPS = (30, 15)       # 在最好的出門時間附近再細分
-DEPART_WINDOW = 3 * 60        # 最早出門之後，最多晚多久出門
 KEEP_PER_STATE = 4
 KEEP_COMPLETE = 40
 POOL = 120                    # 完整行程先用粗略成本留這麼多個，再挑 KEEP_COMPLETE 個算作息分數
@@ -294,7 +293,8 @@ def search(stops: dict[int, Stop], table: TravelTable, routine: Routine, limits:
         return max(pool)[3] if pool else None
 
     if departs is None:
-        last = max(limits.earliest_depart, min(limits.earliest_depart + DEPART_WINDOW, limits.latest_home - 30))
+        # 出門時間從最早出門一路試到最晚到家前 30 分：晚開門的地點、下午的預約場次也排得到，不會白等
+        last = max(limits.earliest_depart, limits.latest_home - 30)
         run(range(limits.earliest_depart, last + 1, COARSE_STEP))
         for step in REFINE_STEPS:
             best = best_depart()

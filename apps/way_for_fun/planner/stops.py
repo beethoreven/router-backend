@@ -64,8 +64,8 @@ def parse(raw) -> list[StopRequest]:
             if not isinstance(b, dict):
                 raise PayloadError("預約的場次格式不對")
             start, end = _time(b.get("start"), "場次開始"), _time(b.get("end"), "場次結束")
-            if end <= start:
-                raise PayloadError("場次結束要比開始晚")
+            if end - start < MIN_STAY:
+                raise PayloadError(f"場次至少要 {MIN_STAY} 分鐘")
             booked = (start, end)
         location = None
         if item.get("location") is not None:
@@ -217,7 +217,7 @@ def build(requests: list[StopRequest], snapshot: dict, months: int, day: date, t
         stops[index] = Stop(
             index=index, key=r.key, name=name, lat=lat, lng=lng, category=category,
             category_label=categories.CATEGORIES[category].label, setting=setting, stay=stay,
-            min_stay=max(MIN_STAY, math.ceil(stay * 0.5)), required=r.required, spans=dh.spans,
+            min_stay=min(stay, max(MIN_STAY, math.ceil(stay * 0.5))), required=r.required, spans=dh.spans,
             last_entry=dh.last_entry, hours_source=dh.source, closed_reason=dh.closed_reason, booked=r.booked,
             nursing_room=any(f.key == "nursing_room" and f.status == "yes" for f in facilities),
             google_place_id=google_id, google_content=google_content, maps_url=maps_url, address=address)

@@ -105,6 +105,15 @@ class Verifier:
 
         return run
 
+    def covered(self, plan: Plan) -> bool:
+        """這個行程的每一段，在它現在的出發時間（15 分一格）都已經驗證過、可以用，而且用的就是驗證的時間。"""
+        for leg in plan.legs:
+            for seg, t in leg.timed():
+                c = self.cache.get(self._key(seg, t))
+                if c is None or not c.ok or c.minutes != seg.minutes:
+                    return False
+        return True
+
     def check(self, plan: Plan) -> dict[tuple[int, int], Checked]:
         """{(第幾段, 段內第幾小段): Checked}。呼叫失敗（逾時、Google 出錯）時丟 GoogleError。"""
         todo: list[tuple[tuple[int, int], tuple, Segment, int]] = []
