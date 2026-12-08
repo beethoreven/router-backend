@@ -462,10 +462,12 @@ def recommend(snapshot: dict, req: Request, *, now: datetime | None = None) -> d
     radius_m = search_radius_m(req.modes)
     depart = departure_time(req.day, now or timeutil.now())
     notes = [NOTE_DISCLAIMER, NOTE_ESTIMATE]
+    partial = False      # 這份結果少了一部分（Google 查不到、大眾運輸確認失敗）：前端給「重新查詢」
 
     google_found, google_ok = _search_google(req, band_index, radius_m, deadline)
     if not google_ok:
         notes.append(NOTE_GOOGLE_DOWN)
+        partial = True
     candidates = gather(snapshot, req, google_found, radius_m)
 
     public_holiday = cache.is_public_holiday(snapshot, req.day)
@@ -505,6 +507,7 @@ def recommend(snapshot: dict, req: Request, *, now: datetime | None = None) -> d
         to_verify = [c for c, _, _, _ in good[:VERIFY_TOP] if "transit" in c.legs]
         if to_verify and not _verify_transit(to_verify, req, depart, deadline):
             notes.append(NOTE_VERIFY_FAILED)
+            partial = True
         notes.append(NOTE_TRANSIT)
         good, _ = ranked()
     good_dropped = len(selected) - len(good)
@@ -534,4 +537,5 @@ def recommend(snapshot: dict, req: Request, *, now: datetime | None = None) -> d
         "closed": [card(c, note=_closed_note(c)) for c in closed[:MAX_SIDE_LIST]],
         "excluded": {"over_limit_or_unreachable": good_dropped},
         "notes": notes,
+        "partial": partial,
     }

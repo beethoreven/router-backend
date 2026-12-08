@@ -161,7 +161,7 @@ def test_transit_is_verified_step_by_step(google):
     routes_calls = google.urls(":computeRoutes")
     assert 0 < len(routes_calls) <= recommend.VERIFY_TOP
     assert routes_calls[0]["body"]["transitPreferences"]["allowedTravelModes"] == ["BUS"]
-    assert recommend.NOTE_TRANSIT in result["notes"]
+    assert recommend.NOTE_TRANSIT in result["notes"] and result["partial"] is False
 
 
 def test_a_place_reachable_only_with_an_unselected_vehicle_is_not_recommended(google):
@@ -187,7 +187,7 @@ def test_route_matrix_failure_is_an_error_but_search_failure_is_a_note(google):
         run(snapshot(*BASE))
     google.failures = {"searchNearby": (500, None), "searchText": (500, None)}
     result = run(snapshot(*BASE))
-    assert recommend.NOTE_GOOGLE_DOWN in result["notes"]
+    assert recommend.NOTE_GOOGLE_DOWN in result["notes"] and result["partial"] is True
     assert all(not k.startswith("g:") for k in by_key(result))
     assert "od:5" not in by_key(result)   # 沒有 Google 就對不到沒有座標的親子館
 
@@ -231,3 +231,9 @@ def test_the_response_shape(google):
     assert set(card) >= {"key", "name", "category", "category_label", "setting", "location", "suitability", "tags",
                          "facilities", "travel", "sources", "maps_url", "score"}
     assert len(result["places"]) <= recommend.MAX_RESULTS
+
+
+def test_a_failed_transit_check_marks_the_result_partial(google):
+    google.failures = {"computeRoutes": (503, {"error": {"status": "UNAVAILABLE"}})}
+    result = run(snapshot(*BASE), modes=("bus",))
+    assert recommend.NOTE_VERIFY_FAILED in result["notes"] and result["partial"] is True
