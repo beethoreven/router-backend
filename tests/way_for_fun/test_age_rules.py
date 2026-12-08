@@ -116,7 +116,7 @@ def test_parent_child_center_for_a_baby():
     assert "CROWD_U5" in {t.code for t in a.tags}
     nursing = next(f for f in a.facilities if f.key == "nursing_room")
     assert nursing.status == "presumed" and "推定" in nursing.note
-    assert a.facility_score == pytest.approx(0.35 * 0.5)
+    assert a.facility_score == pytest.approx(0.30 * 0.5)
 
 
 def test_venue_age_limit_blocks_and_explains():
@@ -128,13 +128,18 @@ def test_venue_age_limit_blocks_and_explains():
     assert not ok.blocked
     under_six = suitability.assess("parent_child_center", "indoor", 83, {"ages": {"min_months": 0, "max_months": 83}})
     assert not under_six.blocked
+    too_old = suitability.assess("parent_child_center", "indoor", 40, {"ages": {"min_months": 0, "max_months": 35}})
+    assert too_old.reason == "場館寫明服務未滿 3 歲的孩子"
+    open_ended = {"ages": {"min_months": 36, "max_months": age_rules.VENUE_AGE_NO_MAX}}
+    assert suitability.assess("museum", "indoor", 12, open_ended).reason == "場館寫明服務 3 歲以上的孩子"
+    assert not suitability.assess("museum", "indoor", 50, open_ended).blocked
 
 
 def test_known_facilities_score_and_presumptions():
     a = suitability.assess("museum", "indoor", 6, {"facilities": ["family_toilet", "elevator", "parking"]})
     statuses = {f.key: f.status for f in a.facilities}
     assert statuses == {"family_toilet": "yes", "elevator": "yes", "parking": "yes", "nursing_room": "presumed"}
-    assert a.facility_score == pytest.approx(0.25 + 0.10 + 0.35 * 0.5)
+    assert a.facility_score == pytest.approx(0.20 + 0.10 + 0.30 * 0.5)
     park = suitability.assess("amusement_park", "outdoor", 40, {"classes": ["觀光遊樂業類"]})
     assert {f.key: f.status for f in park.facilities} == {"family_toilet": "presumed"}
     google = suitability.assess("park", "outdoor", 6, {}, extra_facilities=("accessible_route",))

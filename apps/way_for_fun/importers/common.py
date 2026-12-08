@@ -8,8 +8,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 import unicodedata
 from contextlib import contextmanager
@@ -22,7 +20,7 @@ from psycopg.types.json import Jsonb
 
 from shared import timeutil
 
-from .. import db
+from .. import classification, db
 from ..names import normalize_county, normalize_name, split_address  # noqa: F401 — 匯入器沿用 common.*
 
 LICENSE = "政府資料開放授權條款－第1版"
@@ -128,10 +126,8 @@ class PlaceRow:
     source_updated_at: datetime | None = None
 
     def content_sha256(self) -> str:
-        """分類會用到的內容的雜湊：有變才需要重新分類（importers/classify.py）。"""
-        payload = {"name": self.name, "description": self.description, "facts": self.facts,
-                   "category": self.category}
-        return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        """送給 LLM 分類的文字的雜湊：原文有變才需要重新分類（classification.py）。"""
+        return classification.content_sha256(self.name, self.description, self.facts)
 
 
 _UPSERT = """

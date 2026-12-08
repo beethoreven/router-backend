@@ -3,7 +3,8 @@
 怎麼載入、重試由 shared.snapshot_cache 處理（資料庫是唯一的來源，記憶體只是副本）；這裡只決定
 裝什麼：
 - 地點：只裝推薦用得到的欄位，排除停用的（active=false）和分類判定不適合親子的（family_place=false）。
-  description 這種長文字只給離線分類用，不進快取。
+  有 LLM 分類（place_classifications）而且原文沒變過的，套上驗證過的類別、室內戶外、設施與年齡限制
+  （classification.apply）。description 這種長文字只給離線分類用，不進快取。
 - 假日：從昨天起往後約 400 天（排行程最遠查到今天加 100 天）。
 - 每個來源最後一次成功匯入的時間（資料來源頁顯示用）。
 
@@ -31,7 +32,7 @@ from typing import Mapping
 from shared import timeutil
 from shared.snapshot_cache import SnapshotCache
 
-from . import config, db, geo, names
+from . import classification, config, db, geo, names
 
 log = logging.getLogger(__name__)
 
@@ -131,21 +132,32 @@ def dedupe(places: tuple[Place, ...]) -> tuple[tuple[Place, ...], dict[int, Plac
             {places[i].id: kept[keeper_of[i]] for i in range(len(places))})
 
 
+def _place(r) -> Place:
+    category, setting, facts = classification.apply(r[8], r[9], r[10] or {}, r[13])
+    return Place(id=r[0], source=r[1], name=r[2], address=r[3], county=r[4], district=r[5], lat=r[6],
+                 lng=r[7], category=category, setting=setting, facts=_freeze(facts), website=r[11], phone=r[12])
+
+
 def _read_from_db() -> dict:
     today = timeutil.taipei_today()
     with db.connection() as conn:
         with conn.cursor() as cur:
+            # 每個地點取最新一筆「內容沒變過」的 LLM 分類（classification.py）；原文改過就退回規則的結果。
+            # 規則確定不是出遊地點的（family_place=false，例如觀光署的交通場站、溫泉），模型說是也不放回來；
+            # 模型很有把握說不是的，也排除。
             cur.execute(
-                """SELECT id, source, name, address, county, district, lat, lng, category, setting,
-                          facts, website, phone
-                     FROM places
-                    WHERE active AND family_place IS DISTINCT FROM false
-                    ORDER BY id""")
-            places = tuple(
-                Place(id=r[0], source=r[1], name=r[2], address=r[3], county=r[4], district=r[5],
-                      lat=r[6], lng=r[7], category=r[8], setting=r[9], facts=_freeze(r[10] or {}),
-                      website=r[11], phone=r[12])
-                for r in cur.fetchall())
+                """SELECT p.id, p.source, p.name, p.address, p.county, p.district, p.lat, p.lng, p.category,
+                          p.setting, p.facts, p.website, p.phone, c.verified
+                     FROM places p
+                     LEFT JOIN LATERAL (
+                          SELECT pc.verified FROM place_classifications pc
+                           WHERE pc.place_id = p.id AND pc.content_sha256 = p.content_sha256
+                           ORDER BY pc.created_at DESC LIMIT 1) c ON true
+                    WHERE p.active
+                      AND p.family_place IS DISTINCT FROM false
+                      AND (c.verified ->> 'family_place')::boolean IS DISTINCT FROM false
+                    ORDER BY p.id""")
+            places = tuple(_place(r) for r in cur.fetchall())
             places, by_id = dedupe(places)
             cur.execute("SELECT date, is_holiday, note FROM holidays WHERE date BETWEEN %s AND %s",
                         (today - timedelta(days=1), today + timedelta(days=HOLIDAY_DAYS_AHEAD)))

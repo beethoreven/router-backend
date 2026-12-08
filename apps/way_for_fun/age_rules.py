@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Mapping
 
-RULE_VERSION = "2026-12-08"
+RULE_VERSION = "2026-12-08.1"
 
 DISCLAIMER = "年齡適合度是依公開的育兒與安全建議整理的參考，不是醫療建議。"
 
@@ -256,10 +256,13 @@ TAG_RULES: tuple[TagRule, ...] = (
 
 # 場館自己寫明的服務年齡（facts["ages"]）不包含孩子的月齡時，出現這個 block 標籤。
 VENUE_AGE_LIMIT = "VENUE_AGE_LIMIT"
+# facts["ages"]["max_months"] 是這個值時，表示原文只寫了下限（例如「3 歲以上」）。
+VENUE_AGE_NO_MAX = 1199
 
 FACILITY_LABELS = {
     "nursing_room": "哺集乳室",
     "family_toilet": "親子廁所",
+    "diaper_table": "尿布台",
     "toilet": "廁所",
     "accessible_toilet": "無障礙廁所",
     "elevator": "電梯",
@@ -272,9 +275,9 @@ FACILITY_LABELS = {
 # 設施對這個年齡有多重要：每個年齡段的權重加起來是 1，所以設施分數在 0–1 之間
 # （有 = 1、推定有 = 0.5、不知道 = 0）。停車場要看交通方式，只顯示、不計分。
 FACILITY_WEIGHTS: dict[str, Mapping[str, float]] = {
-    "ABC": MappingProxyType({"nursing_room": 0.35, "family_toilet": 0.25, "accessible_route": 0.15,
-                             "elevator": 0.10, "toilet": 0.10, "stroller_rental": 0.05}),
-    "DE": MappingProxyType({"nursing_room": 0.15, "family_toilet": 0.30, "toilet": 0.20,
+    "ABC": MappingProxyType({"nursing_room": 0.30, "family_toilet": 0.20, "diaper_table": 0.15,
+                             "accessible_route": 0.15, "elevator": 0.10, "toilet": 0.05, "stroller_rental": 0.05}),
+    "DE": MappingProxyType({"nursing_room": 0.10, "family_toilet": 0.25, "diaper_table": 0.10, "toilet": 0.20,
                             "accessible_route": 0.15, "elevator": 0.10, "stroller_rental": 0.10}),
     "FG": MappingProxyType({"family_toilet": 0.30, "toilet": 0.40, "drinking_fountain": 0.15,
                             "accessible_route": 0.15}),

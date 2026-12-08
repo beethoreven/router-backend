@@ -57,8 +57,10 @@ class Assessment:
 
 
 def _age_range_text(first: int, last: int) -> str:
+    if last >= age_rules.VENUE_AGE_NO_MAX:
+        return f"{age.describe(first)}以上"
     if first == 0 and (last + 1) % 12 == 0:
-        return f"{(last + 1) // 12} 歲以下"
+        return f"未滿 {(last + 1) // 12} 歲"
     return f"{age.describe(first)}到 {age.describe(last)}"
 
 
@@ -71,7 +73,9 @@ def _venue_age_limit(months: int, facts: Mapping) -> Tag | None:
         return None
     if first <= months <= last:
         return None
-    return Tag(age_rules.VENUE_AGE_LIMIT, "block", f"場館寫明服務 {_age_range_text(first, last)}的孩子", "場館公告")
+    text = _age_range_text(first, last)
+    space = " " if text[:1].isdigit() else ""
+    return Tag(age_rules.VENUE_AGE_LIMIT, "block", f"場館寫明服務{space}{text}的孩子", "場館公告")
 
 
 def tags_for(category: str, setting: str, months: int, facts: Mapping | None = None) -> tuple[Tag, ...]:
