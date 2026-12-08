@@ -82,8 +82,6 @@ def _read_from_db() -> dict:
             cur.execute("SELECT date, is_holiday, note FROM holidays WHERE date BETWEEN %s AND %s",
                         (today - timedelta(days=1), today + timedelta(days=HOLIDAY_DAYS_AHEAD)))
             holidays = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
-            cur.execute("SELECT DISTINCT EXTRACT(YEAR FROM date)::int FROM holidays")
-            holiday_years = frozenset(r[0] for r in cur.fetchall())
             cur.execute(
                 """SELECT source, max(finished_at) FROM import_runs
                     WHERE status IN ('ok', 'unchanged') GROUP BY source""")
@@ -92,7 +90,6 @@ def _read_from_db() -> dict:
         "places": places,
         "by_id": MappingProxyType({p.id: p for p in places}),
         "holidays": MappingProxyType(holidays),
-        "holiday_years": holiday_years,
         "imports": MappingProxyType(imports),
         "loaded_at": timeutil.now().isoformat(),
         "day": today,
@@ -168,13 +165,12 @@ def status() -> dict:
 
 
 def is_holiday(snapshot: dict, day: date) -> bool | None:
-    """那天是不是放假日（含週末，扣掉補班日）。辦公日曆表沒有那一年時回 None（不知道）。"""
+    """那天是不是放假日（含週末，扣掉補班日）。
+
+    辦公日曆表列了整年的每一天，所以查不到就是那一年還沒匯入（或不在快取的日期範圍），回 None。
+    """
     entry = snapshot["holidays"].get(day)
-    if entry is not None:
-        return entry[0]
-    if day.year not in snapshot["holiday_years"]:
-        return None
-    return day.weekday() >= 5
+    return entry[0] if entry is not None else None
 
 
 def reset_for_tests() -> None:

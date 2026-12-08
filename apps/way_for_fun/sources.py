@@ -4,6 +4,9 @@
 連結；沒有標示就視為沒有取得授權。網站的「資料來源與授權」頁用這裡的內容，年份用最後一次匯入的年份。
 
 key 也是 places.source 與 import_runs.source 的值（holidays 只在 import_runs）。
+
+文化部的「地方文化館」（data.gov.tw 6244）刻意沒接：下載下來每一筆都沒有座標，推薦用不到。
+全國親子館名冊（160907）也沒接：內容停在 111 年，下載點的憑證又過期；改接四個縣市自己的資料集。
 """
 
 from __future__ import annotations
@@ -19,14 +22,9 @@ SOURCES: dict[str, dict] = {
         "provider": "文化部",
         "datasets": [{"name": "博物館", "url": "https://data.gov.tw/dataset/6242"}],
     },
-    "local_culture": {
-        "provider": "文化部",
-        "datasets": [{"name": "地方文化館", "url": "https://data.gov.tw/dataset/6244"}],
-    },
     "parent_child": {
-        "provider": "衛生福利部社會及家庭署、桃園市政府婦幼發展局、臺中市政府社會局、新北市政府社會局、臺北市政府社會局",
+        "provider": "桃園市政府婦幼發展局、臺中市政府社會局、新北市政府社會局、臺北市政府社會局",
         "datasets": [
-            {"name": "全國親子館(托育資源中心)名冊", "url": "https://data.gov.tw/dataset/160907"},
             {"name": "桃園市親子館名冊", "url": "https://data.gov.tw/dataset/168375"},
             {"name": "臺中市公私協力托育資源中心", "url": "https://data.gov.tw/dataset/83671"},
             {"name": "新北市公共親子中心", "url": "https://data.gov.tw/dataset/123449"},
@@ -39,7 +37,7 @@ SOURCES: dict[str, dict] = {
     },
 }
 
-PLACE_SOURCES = ("tourism", "museum", "local_culture", "parent_child")
+PLACE_SOURCES = ("tourism", "museum", "parent_child")
 
 
 def public_list(imports: dict[str, str]) -> list[dict]:

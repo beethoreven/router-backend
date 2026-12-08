@@ -41,7 +41,7 @@ def test_meta_works_before_any_data_is_loaded(client):
     assert resp.status_code == 200
     assert body["data_loaded"] is False
     keys = [s["key"] for s in body["sources"]]
-    assert keys == ["tourism", "museum", "local_culture", "parent_child", "holidays"]
+    assert keys == ["tourism", "museum", "parent_child", "holidays"]
     assert all(s["license"]["url"] == "https://data.gov.tw/license" for s in body["sources"])
     assert all(s["imported_at"] is None for s in body["sources"])
 

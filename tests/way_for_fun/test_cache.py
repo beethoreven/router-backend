@@ -111,8 +111,8 @@ def test_failed_daily_reload_keeps_serving_the_old_snapshot(db_config, monkeypat
     assert not cache._refresh_lock.locked()
 
 
-def _fake_snapshot(places=(), holidays=None, years=()):
-    return {"places": tuple(places), "holidays": holidays or {}, "holiday_years": frozenset(years)}
+def _fake_snapshot(places=(), holidays=None):
+    return {"places": tuple(places), "holidays": holidays or {}}
 
 
 def test_nearby_filters_by_radius_and_sorts_by_distance():
@@ -135,13 +135,10 @@ def test_is_holiday_uses_the_office_calendar_and_knows_what_it_does_not_know():
 
     makeup_saturday = date(2026, 2, 7)
     lunar_new_year = date(2026, 2, 17)
-    snap = _fake_snapshot(holidays={makeup_saturday: (False, "補行上班"), lunar_new_year: (True, "春節")},
-                          years={2026})
+    snap = _fake_snapshot(holidays={makeup_saturday: (False, "補行上班"), lunar_new_year: (True, "春節")})
     assert is_holiday(snap, makeup_saturday) is False
     assert is_holiday(snap, lunar_new_year) is True
-    assert is_holiday(snap, date(2026, 3, 1)) is True       # 一般的星期日
-    assert is_holiday(snap, date(2026, 3, 2)) is False      # 一般的星期一
-    assert is_holiday(snap, date(2027, 3, 1)) is None       # 2027 年的日曆還沒匯入
+    assert is_holiday(snap, date(2027, 3, 1)) is None       # 那一年的日曆還沒匯入
 
 
 def test_meta_shows_import_times(db_client, db_env):
