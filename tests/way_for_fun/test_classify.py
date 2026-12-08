@@ -336,10 +336,17 @@ def test_an_upload_that_never_reached_anthropic_is_recorded_and_sent_again(db_co
         ("failed", "ConnectionError", 1, "unknown")]
     assert _candidate_names() == ["公園甲"]
 
-    # 下次先到 Anthropic 查：那邊沒有，才重送。
+    # 馬上再跑：Anthropic 可能還在建立那一批，查不到也先不送。
     del fake.messages.batches.create
+    rc, lines = _run(fake)
+    assert rc == 1 and fake.messages.batches.created == [] and fake.messages.batches.listed == 1
+    assert any("可能還在建立" in line for line in lines)
+    assert _sql("SELECT status, detail ->> 'upload' FROM import_runs") == [("failed", "unknown")]
+
+    # 過了等待時間再跑：那邊還是沒有，才重送。
+    _sql("UPDATE import_runs SET started_at = now() - interval '1 hour' RETURNING id")
     rc, _ = _run(fake)
-    assert rc == 0 and len(fake.messages.batches.created) == 1 and fake.messages.batches.listed == 1
+    assert rc == 0 and len(fake.messages.batches.created) == 1 and fake.messages.batches.listed == 2
     assert sorted(_sql("SELECT status, error_type, detail ->> 'upload' FROM import_runs")) == [
         ("failed", "ConnectionError", "none"), ("ok", "", None)]
 
@@ -507,3 +514,59 @@ def test_the_cache_uses_the_newest_classification(db_config):
     _classify(ids["公園甲"], {"category": "zoo", "confidence": "high"}, sha)
     (place,) = cache.public.reload()["places"]
     assert place.category == "zoo"
+
+
+def test_an_unknown_result_does_not_hide_an_earlier_good_classification_of_the_same_text(db_config):
+    from apps.way_for_fun import cache
+
+    ids = _places(公園甲={})
+    sha = cl.content_sha256("公園甲", "", {})
+    _classify(ids["公園甲"], {"category": "zoo", "confidence": "high"}, sha, version="2026-01-01")
+    _sql("UPDATE place_classifications SET created_at = now() - interval '1 day' RETURNING place_id")
+    _classify(ids["公園甲"], {"unknown_reason": "refusal"}, sha)       # 新版提示這次被拒答
+    (place,) = cache.public.reload()["places"]
+    assert place.category == "zoo"
+
+
+def test_a_pending_batch_whose_results_expired_is_marked_failed_instead_of_blocking_every_run(db_config):
+    _places(公園甲={})
+    fake = _park_client()
+    fake.messages.batches.statuses = ["in_progress"]
+    assert _run(fake, wait_minutes=0)[0] == 2
+
+    # 一個多月後才回來收：batch 還查得到，結果已經被刪了。
+    fake.messages.batches.statuses = ["ended"]
+
+    def gone(batch_id):
+        raise type("NotFoundError", (Exception,), {"status_code": 404})("results not found")
+
+    fake.messages.batches.results = gone
+    rc, lines = _run(fake)
+    assert rc == 1 and "保存期限" in lines[-1]
+    assert _sql("SELECT status, error_type, detail ->> 'upload' FROM import_runs") == [("failed", "expired", "expired")]
+
+    # 不再卡住：下一次照常重新送出。
+    del fake.messages.batches.results
+    assert _run(fake)[0] == 0 and len(fake.messages.batches.created) == 2
+
+
+def test_a_batch_created_after_its_row_was_given_up_on_is_still_collected(db_config):
+    """上傳超過等待時間，別的 classify 把這筆標成失敗；之後 create 才回來，這一批照樣要收得到。"""
+    _places(公園甲={})
+    fake = _park_client()
+    real_create = fake.messages.batches.create
+
+    def slow_create(**kwargs):
+        _sql("UPDATE import_runs SET status = 'failed', finished_at = now(), "
+             "detail = detail || '{\"upload\": \"none\"}' RETURNING id")
+        return real_create(**kwargs)
+
+    fake.messages.batches.create = slow_create
+    fake.messages.batches.statuses = ["in_progress"]
+    assert _run(fake, wait_minutes=0)[0] == 2
+    assert _sql("SELECT status, finished_at IS NULL, detail ->> 'batch_id' FROM import_runs") == [
+        ("running", True, "msgbatch_1")]
+    fake.messages.batches.statuses = ["ended"]
+    del fake.messages.batches.create
+    assert _run(fake)[0] == 0 and len(fake.messages.batches.created) == 1
+    assert _sql("SELECT count(*) FROM place_classifications") == [(1,)]

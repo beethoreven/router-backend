@@ -141,12 +141,16 @@ def make_client(cfg: config.WayForFunConfig, *, max_retries: int = 3):
     kwargs = {"base_url": cfg.anthropic_base_url, "max_retries": max_retries, "timeout": 120.0}
     if cfg.anthropic_api_key:
         kwargs["api_key"] = cfg.anthropic_api_key
+    missing = ("找不到 Anthropic 的憑證：在終端機跑 `ant auth login`，"
+               "或在 router-backend/.env 設 WAY_FOR_FUN__ANTHROPIC_API_KEY")
     try:
-        return anthropic.Anthropic(**kwargs)
-    except anthropic.CredentialsError as exc:   # 什麼憑證都沒有時，SDK 在這裡就丟出來
-        raise RuntimeError(
-            "找不到 Anthropic 的憑證：在終端機跑 `ant auth login`，"
-            "或在 router-backend/.env 設 WAY_FOR_FUN__ANTHROPIC_API_KEY") from exc
+        client = anthropic.Anthropic(**kwargs)
+    except anthropic.CredentialsError as exc:   # 指定的設定檔不存在時，SDK 在這裡就丟出來
+        raise RuntimeError(missing) from exc
+    # 什麼都沒設時 SDK 照樣建得出來，到送請求才失敗；在動資料庫、查 batch 之前就停下來。
+    if not (client.api_key or client.auth_token or client.credentials is not None):
+        raise RuntimeError(missing)
+    return client
 
 
 _NO_DOTENV_KEY = "（.env 沒有設 WAY_FOR_FUN__ANTHROPIC_API_KEY）"
@@ -200,17 +204,31 @@ def _start_run(detail: dict) -> int | None:
 
 def _update_run(run_id: int, *, status: str | None = None, error_type: str | None = None,
                 rows_in: int | None = None, rows_upserted: int | None = None, detail: dict | None = None) -> None:
-    """沒給的欄位維持原值；給了 status 就同時記下結束時間。"""
+    """沒給的欄位維持原值；給了 status 就同時記下結束時間（改回 running 時清掉）。"""
     with db.connection() as conn:
         conn.execute(
             """UPDATE import_runs
                   SET status = COALESCE(%s::text, status),
-                      finished_at = CASE WHEN %s::text IS NULL THEN finished_at ELSE now() END,
+                      finished_at = CASE WHEN %s::text IS NULL THEN finished_at
+                                         WHEN %s::text = 'running' THEN NULL ELSE now() END,
                       error_type = COALESCE(%s::text, error_type),
                       rows_in = COALESCE(%s::integer, rows_in), rows_upserted = COALESCE(%s::integer, rows_upserted),
                       detail = detail || %s
                 WHERE id = %s""",
-            (status, status, error_type, rows_in, rows_upserted, Jsonb(detail or {}), run_id))
+            (status, status, status, error_type, rows_in, rows_upserted, Jsonb(detail or {}), run_id))
+
+
+def _results_gone(batch) -> bool:
+    """batch 建立超過保存期限：結果已經被 Anthropic 刪掉了。"""
+    created = getattr(batch, "created_at", None)
+    return created is not None and datetime.now(created.tzinfo) - created > timedelta(days=RESULTS_KEPT_DAYS)
+
+
+def _results_unavailable(exc: BaseException) -> bool:
+    """下載結果時發現結果已經不在了（404、410，或跑完的 batch 沒有 results_url）。"""
+    if getattr(exc, "status_code", None) in (404, 410):
+        return True
+    return type(exc).__name__ == "AnthropicError" and "results_url" in str(exc)
 
 
 def _rejected(exc: BaseException) -> bool:
@@ -303,9 +321,15 @@ def _settle(client, rows: list[Unsettled], out) -> str:
             _adopt(row, matches)
             out(f"上次送出時中斷了，不過 Anthropic 有收到（batch {'、'.join(matches)}），接著收，不重送。")
             return "adopted"
-        if row.status == "running" and row.age_seconds < UPLOAD_GRACE_SECONDS:
-            out(f"✗ 另一個 classify 在 {max(1, int(row.age_seconds // 60))} 分鐘前開始送出，可能還在上傳，"
-                f"這次不送。等它結束（最多 {UPLOAD_GRACE_SECONDS // 60} 分鐘）再執行。")
+        if row.age_seconds < UPLOAD_GRACE_SECONDS:
+            minutes = max(1, int(row.age_seconds // 60))
+            if row.status == "running":
+                out(f"✗ 另一個 classify 在 {minutes} 分鐘前開始送出，可能還在上傳，"
+                    f"這次不送。等它結束（最多 {UPLOAD_GRACE_SECONDS // 60} 分鐘）再執行。")
+            else:
+                # 逾時或 5xx 時，Anthropic 可能還在建立那一批；太早查會查不到，結果重送、付兩次錢。
+                out(f"✗ 上次送出在 {minutes} 分鐘前中斷了，Anthropic 那邊可能還在建立那一批，這次不送。"
+                    f"等送出後滿 {UPLOAD_GRACE_SECONDS // 60} 分鐘再執行，到時查得到就接著收，查不到才重送。")
             return "wait"
         _update_run(row.id, status="failed", error_type="interrupted" if row.status == "running" else None,
                     detail={"upload": "none"})
@@ -546,7 +570,8 @@ def run(*, limit: int | None = None, dry_run: bool = False, wait_minutes: float 
                     "不會重送。")
             raise
         batch_id = batch.id
-        _update_run(run_id, rows_in=len(chosen), detail={"batch_id": batch_id})
+        # 上傳太久時，別的 classify 可能已經把這筆標成失敗；有了 batch_id 就改回 running，下次才收得到。
+        _update_run(run_id, status="running", rows_in=len(chosen), detail={"batch_id": batch_id})
         out(f"已送出 {len(chosen)} 筆（batch {batch_id}）。通常一小時內跑完，最多 24 小時。")
 
     try:
@@ -559,8 +584,20 @@ def run(*, limit: int | None = None, dry_run: bool = False, wait_minutes: float 
     if batch is None:
         out(f"batch {batch_id} 在 {wait_minutes:g} 分鐘內還沒跑完。之後再執行同一個指令，會接著收這一批。")
         return 2
-    stats = collect(client, batch_id, prompt_version=detail.get("prompt_version", classification.PROMPT_VERSION),
-                    model=detail.get("model", classification.MODEL))
+    try:
+        if _results_gone(batch):
+            raise LookupError("results expired")
+        stats = collect(client, batch_id,
+                        prompt_version=detail.get("prompt_version", classification.PROMPT_VERSION),
+                        model=detail.get("model", classification.MODEL))
+    except Exception as exc:
+        if isinstance(exc, LookupError) or _results_unavailable(exc):
+            # 結果過了保存期限：這一批永遠收不到了。標成失敗，不然它一直是 running，之後每次都卡在這裡。
+            _update_run(run_id, status="failed", error_type="expired", detail={"upload": "expired"})
+            out(f"✗ batch {batch_id} 的結果已經過了 Anthropic 的保存期限（{RESULTS_KEPT_DAYS} 天），收不回來了。"
+                "已經標成失敗，再執行一次會重新送出。")
+            return 1
+        raise
     _update_run(run_id, status="ok", rows_in=stats.results, rows_upserted=stats.saved, detail=stats.public())
     report(stats, out)
     return 0

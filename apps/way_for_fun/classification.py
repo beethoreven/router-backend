@@ -149,6 +149,9 @@ SCHEMA = {
 
 # ---------------------------------------------------------------- 文件與雜湊
 
+_LABELS = ("名稱", "觀光署分類", "博物館類型", "開放時間", "票價", "介紹")
+
+
 def document(name: str, description: str, facts: Mapping) -> str:
     """送給模型的文字。只放原文，不放程式解析或推出來的值。"""
     lines = [f"名稱：{name}"]
@@ -164,6 +167,24 @@ def document(name: str, description: str, facts: Mapping) -> str:
     if description:
         lines.append(f"介紹：{description}")
     return "\n".join(lines)
+
+
+def _fields(doc: str) -> list[str]:
+    """document() 的文字拆回各欄的原文，拿掉程式自己加的標籤（「名稱：」「介紹：」…）。
+
+    引文只能出自原文：標籤是程式寫的，拿「名稱」兩個字當引文不能佐證任何值。
+    欄位裡本來就有換行（介紹常常有），沒有標籤開頭的行接在上一欄後面。
+    """
+    fields: list[list[str]] = []
+    for line in doc.split("\n"):
+        label, sep, rest = line.partition("：")
+        if sep and label in _LABELS:
+            fields.append([rest])
+        elif fields:
+            fields[-1].append(line)
+        else:
+            fields.append([line])
+    return ["\n".join(f) for f in fields]
 
 
 def document_sha256(doc: str) -> str:
@@ -215,8 +236,31 @@ def _months(number: float, unit: str, *, upper: bool, exclusive: bool) -> int:
     return round(number * 12) - (1 if exclusive else 0)
 
 
-def _ages(ages: Mapping, quote_norm: str) -> dict | None:
-    """模型抄下的年齡限制 → {"min_months", "max_months"}；對不上引文或不合理就回 None。"""
+_CN_NUMERALS = "〇零一二三四五六七八九十兩"
+
+
+def _number_in(raw: str, quote: str) -> tuple[bool, bool]:
+    """數字是不是引文裡一個完整的數（「12 歲」的 2、「十二」的二都不算），以及它後面是不是緊接著單位。"""
+    text = "".join(ch for ch in unicodedata.normalize("NFKC", quote).replace("臺", "台")
+                   if not ch.isspace() and unicodedata.category(ch) != "Cf")
+    raw = unicodedata.normalize("NFKC", raw).strip()
+    after_digits = "0-9." + (_CN_NUMERALS if raw[:1] in _CN_NUMERALS else "")
+    found = adjacent = False
+    for m in re.finditer(rf"(?<![0-9.{_CN_NUMERALS}]){re.escape(raw)}(?![{after_digits}])", text):
+        found = True
+        if re.match(r"(足?歲|個?月)", text[m.end():]):
+            adjacent = True
+    return found, adjacent
+
+
+def _ages(ages: Mapping, quote_norm: str, quote: str | None = None) -> dict | None:
+    """模型抄下的年齡限制 → {"min_months", "max_months"}；對不上引文或不合理就回 None。
+
+    數字要是引文裡完整的一個數，而且至少有一邊的數字後面緊接著單位：抄錯一位數（「12 歲」抄成 2）
+    會變成擋人的年齡限制，不能只看是不是子字串。
+    """
+    quote = quote_norm if quote is None else quote
+    any_adjacent = False
     units = {side: ages.get(f"{side}_unit") or "" for side in ("min", "max")}
     # 「0 至 6 歲」「2-12 歲」只在後面寫一次單位：沒寫單位的那一邊沿用另一邊的。
     units = {"min": units["min"] or units["max"], "max": units["max"] or units["min"]}
@@ -229,11 +273,15 @@ def _ages(ages: Mapping, quote_norm: str) -> dict | None:
         number = _number(raw)
         if number is None or unit not in AGE_UNITS or normalize(raw) not in quote_norm:
             return None
+        found, adjacent = _number_in(raw, quote)
+        if not found:
+            return None
+        any_adjacent = any_adjacent or adjacent
         if ("月" if unit == "個月" else unit) not in quote_norm:
             return None
         bounds.append(_months(number, unit, upper=side == "max", exclusive=bool(ages.get("max_exclusive"))))
     first, last = bounds
-    if first is None and last is None:
+    if (first is None and last is None) or not any_adjacent:
         return None
     first = 0 if first is None else first
     last = age_rules.VENUE_AGE_NO_MAX if last is None else last
@@ -248,14 +296,14 @@ def verify(output: Mapping, doc: str) -> dict:
     沒採用的值不寫；引文對不上原文的記在 rejected。類別要模型有一定把握（high、medium）才採用；
     「不是出遊地點」會讓地點整個不出現在推薦裡，所以要 high 才採用。
     """
-    source = normalize(doc)
+    sources = [s for s in (normalize(f) for f in _fields(doc)) if s]
     verified: dict = {}
     rejected: list[dict] = []
     confidence = output.get("confidence") if output.get("confidence") in CONFIDENCE else "low"
 
     def supported(field: str, value, quote) -> str | None:
         q = normalize(str(quote or ""))
-        if len(q) >= 2 and q in source:
+        if len(q) >= 2 and any(q in s for s in sources):
             return q
         rejected.append({"field": field, "value": value, "quote": str(quote or "")[:80]})
         return None
@@ -286,7 +334,7 @@ def verify(output: Mapping, doc: str) -> dict:
     if ages.get("kind") == "limit":
         quote = supported("ages", "limit", ages.get("quote"))
         if quote:
-            parsed = _ages(ages, quote)
+            parsed = _ages(ages, quote, str(ages.get("quote") or ""))
             if parsed:
                 verified["ages"] = parsed
             else:

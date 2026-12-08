@@ -143,6 +143,7 @@ def _read_from_db() -> dict:
     with db.connection() as conn:
         with conn.cursor() as cur:
             # 每個地點取最新一筆「內容沒變過」的 LLM 分類（classification.py）；原文改過就退回規則的結果。
+            # 模型拒答、被截斷、JSON 壞掉的那幾筆不算：不能蓋掉同一段原文之前成功的分類。
             # 規則確定不是出遊地點的（family_place=false，例如觀光署的交通場站、溫泉），模型說是也不放回來；
             # 模型很有把握說不是的，也排除。
             cur.execute(
@@ -152,6 +153,7 @@ def _read_from_db() -> dict:
                      LEFT JOIN LATERAL (
                           SELECT pc.verified FROM place_classifications pc
                            WHERE pc.place_id = p.id AND pc.content_sha256 = p.content_sha256
+                             AND NOT (pc.verified ? 'unknown_reason')
                            ORDER BY pc.created_at DESC LIMIT 1) c ON true
                     WHERE p.active
                       AND p.family_place IS DISTINCT FROM false

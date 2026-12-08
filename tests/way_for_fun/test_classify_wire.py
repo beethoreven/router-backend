@@ -220,3 +220,14 @@ def test_the_credential_named_before_sending_is_the_one_the_real_sdk_picked(db_c
     with_key = dataclasses.replace(cfg, anthropic_api_key="key-from-dotenv")
     assert classify.credential_source(with_key, classify.make_client(with_key)) == (
         "router-backend/.env 的 WAY_FOR_FUN__ANTHROPIC_API_KEY")
+
+
+def test_with_no_credential_anywhere_the_run_stops_before_touching_anything(monkeypatch, tmp_path):
+    """什麼都沒設（沒有環境變數、沒有 `ant auth login`）時 SDK 照樣建得出 client；要在這裡就停。"""
+    for name in _CREDENTIAL_ENV + ("ANTHROPIC_CONFIG_DIR",):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
+    cfg = dataclasses.replace(config.get(), anthropic_api_key="", anthropic_base_url="http://127.0.0.1:9")
+    with pytest.raises(RuntimeError, match="ant auth login"):
+        classify.make_client(cfg)

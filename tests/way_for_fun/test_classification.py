@@ -172,6 +172,12 @@ def test_ages_are_converted_by_the_program(text, fields, expected):
     ("6 至 3 歲", {"min_number": "6", "min_unit": "歲", "max_number": "3", "max_unit": "歲"}),
     ("300 歲以下", {"max_number": "300", "max_unit": "歲"}),
     ("幾歲都可以", {}),
+    # 抄錯一位數：「12」裡的 2、「十二」裡的二都不是完整的數，不能變成擋人的年齡限制。
+    ("12 歲以下", {"max_number": "2", "max_unit": "歲"}),
+    ("十二歲以下", {"max_number": "二", "max_unit": "歲"}),
+    ("112 年起，3 歲以上", {"min_number": "12", "min_unit": "歲"}),
+    # 數字是完整的數、單位也在引文裡，但數字後面不是單位（是樓層）。
+    ("2 樓遊戲區，限 3 歲", {"min_number": "2", "min_unit": "歲"}),
 ])
 def test_ages_that_do_not_match_the_quote_are_dropped(text, fields):
     assert _ages(text, **fields) is None
@@ -241,3 +247,21 @@ def test_the_schema_and_prompt_cover_every_category_and_facility():
     assert sorted(cl.FACILITY_HINTS) == sorted(age_rules.FACILITY_LABELS)
     for key in [*ours, *age_rules.FACILITY_LABELS]:
         assert f"{key}：" in cl.SYSTEM_PROMPT
+
+
+def test_the_programs_own_labels_are_not_evidence():
+    """「名稱」「介紹」這些標籤是程式加的，不是原文：拿來當引文不能佐證任何值。"""
+    doc = cl.document("某公園", "綠地很大，有沙坑。", {"hours_text": "全天開放"})
+    v = cl.verify(output(category={"value": "zoo", "quote": "名稱"},
+                         family_place={"value": "no", "quote": "介紹："},
+                         setting={"value": "indoor", "quote": "開放時間"}), doc)
+    assert "category" not in v and "family_place" not in v and "setting" not in v
+    assert {r["field"] for r in v["rejected"]} == {"category", "family_place", "setting"}
+
+
+def test_a_quote_may_not_join_two_fields_but_may_span_lines_inside_one():
+    doc = cl.document("某公園", "第一段介紹。\n第二段：有哺乳室。", {"fee_text": "免費"})
+    joined = cl.verify(output(setting={"value": "outdoor", "quote": "某公園免費"}), doc)     # 名稱接票價
+    assert "setting" not in joined
+    spanning = cl.verify(output(facilities=[{"key": "nursing_room", "quote": "第一段介紹。第二段：有哺乳室"}]), doc)
+    assert spanning["facilities"] == ["nursing_room"]
