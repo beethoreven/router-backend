@@ -1,0 +1,143 @@
+"""呼叫 Google 的共用部分：金鑰、field mask、逾時、錯誤、同時送出好幾個呼叫。
+
+- 金鑰放在 X-Goog-Api-Key 標頭，不放網址（網址可能進 log）。
+- 每次都帶 field mask：它決定計費的 SKU，也避免拿到用不到的資料。
+- 每個呼叫都有逾時；一個推薦或排行程請求的所有呼叫共用一個 Deadline（config.request_deadline_seconds），
+  不會讓 router 共用的 16 條執行緒被 Google 卡住。
+- User-Agent 用 requests 的預設值，不帶專案名稱。
+- 出錯一律丟 GoogleError；log 只記哪支 API、HTTP 狀態碼和 Google 的錯誤代碼，
+  不記回應內容（可能有地點資料）、請求內容（有使用者的座標）或金鑰。
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
+from typing import Callable, TypeVar
+from urllib.parse import urlparse
+
+import requests
+
+from .. import config
+
+log = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+# 剩不到這麼多秒就不再送新的呼叫。
+MIN_SECONDS = 0.5
+MAX_PARALLEL = 6
+LANGUAGE = "zh-TW"
+REGION = "tw"
+
+
+class GoogleError(Exception):
+    """kind：timeout / network / http / bad_response / deadline。"""
+
+    def __init__(self, kind: str, status: int | None = None, google_status: str = ""):
+        super().__init__(" ".join(str(x) for x in (kind, status, google_status) if x))
+        self.kind = kind
+        self.status = status
+        self.google_status = google_status
+
+
+class Deadline:
+    def __init__(self, seconds: float):
+        self._end = time.monotonic() + seconds
+
+    def remaining(self) -> float:
+        return self._end - time.monotonic()
+
+
+_local = threading.local()
+
+
+def _session() -> requests.Session:
+    session = getattr(_local, "session", None)
+    if session is None:
+        session = _local.session = requests.Session()
+    return session
+
+
+def send(method: str, url: str, *, headers: dict, body: dict | None, params: dict | None,
+         timeout: float) -> tuple[int, object]:
+    """真正送出 HTTP 的地方（測試換成假的）。回 (狀態碼, 解析後的 JSON；不是 JSON 時是 None)。"""
+    resp = _session().request(method, url, headers=headers, json=body, params=params,
+                              timeout=(min(5.0, timeout), timeout))
+    try:
+        data = resp.json()
+    except ValueError:
+        data = None
+    return resp.status_code, data
+
+
+def _api_name(url: str) -> str:
+    path = urlparse(url).path
+    return path.rsplit("/", 1)[-1] if ":" in path else "places/{id}"
+
+
+def call(method: str, url: str, *, field_mask: str, deadline: Deadline, body: dict | None = None,
+         params: dict | None = None):
+    remaining = deadline.remaining()
+    if remaining < MIN_SECONDS:
+        raise GoogleError("deadline")
+    cfg = config.get()
+    headers = {"X-Goog-Api-Key": cfg.google_maps_api_key, "X-Goog-FieldMask": field_mask}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    try:
+        status, data = send(method, url, headers=headers, body=body, params=params,
+                            timeout=min(float(cfg.google_timeout_seconds), remaining))
+    except requests.Timeout:
+        log.warning("[way-for-fun] Google %s timed out", _api_name(url))
+        raise GoogleError("timeout") from None
+    except requests.RequestException as exc:
+        log.warning("[way-for-fun] Google %s failed: %s", _api_name(url), type(exc).__name__)
+        raise GoogleError("network") from None
+    if status != 200:
+        google_status = ""
+        if isinstance(data, dict) and isinstance(data.get("error"), dict):
+            google_status = str(data["error"].get("status", ""))[:40]
+        log.warning("[way-for-fun] Google %s answered %s %s", _api_name(url), status, google_status)
+        raise GoogleError("http", status, google_status)
+    if data is None:
+        raise GoogleError("bad_response")
+    return data
+
+
+_pool: ThreadPoolExecutor | None = None
+_pool_lock = threading.Lock()
+
+
+def _get_pool() -> ThreadPoolExecutor:
+    """第一次用到時才建（不在 import 或 create_app 時開執行緒）。"""
+    global _pool
+    if _pool is None:
+        with _pool_lock:
+            if _pool is None:
+                _pool = ThreadPoolExecutor(max_workers=MAX_PARALLEL, thread_name_prefix="way-for-fun-google")
+    return _pool
+
+
+def parallel(calls: list[Callable[[], T]], deadline: Deadline) -> list[T | GoogleError]:
+    """同時送出好幾個呼叫，等到全部回來或時間用完。每個位置是結果，或那個呼叫的 GoogleError。"""
+    if not calls:
+        return []
+    if len(calls) == 1:
+        try:
+            return [calls[0]()]
+        except GoogleError as exc:
+            return [exc]
+    futures = [_get_pool().submit(c) for c in calls]
+    results: list[T | GoogleError] = []
+    for future in futures:
+        try:
+            results.append(future.result(timeout=max(0.0, deadline.remaining())))
+        except FuturesTimeout:
+            results.append(GoogleError("deadline"))
+        except GoogleError as exc:
+            results.append(exc)
+    return results

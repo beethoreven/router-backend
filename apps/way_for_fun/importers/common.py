@@ -23,6 +23,7 @@ from psycopg.types.json import Jsonb
 from shared import timeutil
 
 from .. import db
+from ..names import normalize_county, normalize_name, split_address  # noqa: F401 — 匯入器沿用 common.*
 
 LICENSE = "政府資料開放授權條款－第1版"
 TIMEOUT = (15, 120)
@@ -80,27 +81,6 @@ def clean(text, limit: int | None = None) -> str:
     s = re.sub(r"[ \t\r\f\v]+", " ", s)
     s = re.sub(r"\s*\n\s*", "\n", s).strip()
     return s[:limit] if limit else s
-
-
-def normalize_county(county: str) -> str:
-    return clean(county).replace("台", "臺")
-
-
-def normalize_name(name: str) -> str:
-    """比對用的名稱：全半形統一、台→臺、拿掉空白和標點、英文小寫。"""
-    s = unicodedata.normalize("NFKC", name or "").replace("台", "臺")
-    return re.sub(r"[\W_]+", "", s).lower()
-
-
-_DISTRICT = re.compile(r"^(?:\d{3,6})?\s*(?P<county>[^\d\s]{2}[縣市])(?P<district>[^\d\s]{1,4}?[區鄉鎮市])")
-
-
-def split_address(address: str) -> tuple[str, str]:
-    """「813高雄市左營區龜山巷157-2號」→（高雄市, 左營區）。認不出來就回空字串。"""
-    m = _DISTRICT.match(normalize_county(address))
-    if not m:
-        return "", ""
-    return m.group("county"), m.group("district")
 
 
 def strip_postcode(address: str) -> str:

@@ -16,7 +16,7 @@ import io
 import json
 import zipfile
 
-from .. import categories, db, geo, hours
+from .. import categories, db, geo, hours, names
 from . import common
 
 SOURCE = "tourism"
@@ -44,13 +44,13 @@ def _ints(values) -> list[int]:
 def parse(zip_bytes: bytes) -> list[common.PlaceRow]:
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as z:
         attractions = _member(z, "AttractionList.json").get("Attractions") or []
-        names = set(z.namelist())
+        members = set(z.namelist())
         service = {}
-        if "AttractionServiceTimeList.json" in names:
+        if "AttractionServiceTimeList.json" in members:
             for item in _member(z, "AttractionServiceTimeList.json").get("AttractionServiceTimes") or []:
                 service[item.get("AttractionID")] = item.get("ServiceTimes") or []
         fees = {}
-        if "AttractionFeeList.json" in names:
+        if "AttractionFeeList.json" in members:
             for item in _member(z, "AttractionFeeList.json").get("AttractionFees") or []:
                 fees[item.get("AttractionID")] = item.get("Fees") or []
 
@@ -59,7 +59,7 @@ def parse(zip_bytes: bytes) -> list[common.PlaceRow]:
         if not isinstance(a, dict) or a.get("ServiceStatus") != 1:
             continue
         source_id = common.clean(a.get("AttractionID"))
-        name = common.clean(a.get("AttractionName"), 120)
+        name = names.strip_county_label(common.clean(a.get("AttractionName"), 120))
         lat, lng = a.get("PositionLat"), a.get("PositionLon")
         if not source_id or not name or not geo.valid_coordinate(lat, lng):
             continue

@@ -39,6 +39,24 @@ SOURCES: dict[str, dict] = {
 
 PLACE_SOURCES = ("tourism", "museum", "parent_child")
 
+# 親子館是四個縣市各自的資料集（facts["dataset"]），卡片上標示那一筆實際的提供機關。
+PARENT_CHILD_PROVIDERS = {
+    "taoyuan": "桃園市政府婦幼發展局",
+    "taichung": "臺中市政府社會局",
+    "new_taipei": "新北市政府社會局",
+    "taipei": "臺北市政府社會局",
+}
+
+GOOGLE = {"key": "google", "label": "Google Maps"}
+
+
+def place_label(source: str, facts) -> dict:
+    """地點卡上的資料來源：{key, label}。"""
+    provider = SOURCES[source]["provider"]
+    if source == "parent_child":
+        provider = PARENT_CHILD_PROVIDERS.get((facts or {}).get("dataset"), provider)
+    return {"key": source, "label": provider}
+
 
 def public_list(imports: dict[str, str]) -> list[dict]:
     """給 /api/meta：每個來源的出處、授權與最後匯入時間（沒匯入過是 None）。"""

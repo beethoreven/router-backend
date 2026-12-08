@@ -161,6 +161,14 @@ GOOGLE_TYPES = {
 }
 
 
+# Google 搜尋可能帶回的成人場所（例如被標成 amusement_center 的電子遊戲場），名稱對到就不推薦。
+NOT_FAMILY_NAMES = re.compile(r"電子遊戲|電子遊藝|遊藝場|彩券|撞球|網咖|KTV|夜店|酒吧|酒店|賓館|汽車旅館|成人|麻將")
+
+
+def family_name(name: str) -> bool:
+    return not NOT_FAMILY_NAMES.search(name or "")
+
+
 def from_google(name: str, primary_type: str | None, types: list[str] | tuple[str, ...]) -> str:
     by_name = from_name(name)
     if by_name:

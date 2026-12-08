@@ -130,6 +130,39 @@ def test_nearby_filters_by_radius_and_sorts_by_distance():
     assert 400 < found[0][1] < 600 and 7_000 < found[1][1] < 9_000
 
 
+def test_the_same_place_from_two_sources_is_kept_once():
+    from apps.way_for_fun.cache import Place, dedupe
+
+    hours = MappingProxyType({"weekly": None, "closed_weekdays": (0,)})
+    places = (
+        # 觀光署與文化部各一筆、150 公尺內、名稱只差「台／臺」：留資料多的那筆（有營業時間）
+        Place(1, "tourism", "台北植物園", "", "", "", 25.0320, 121.5090, "botanical_garden", "outdoor"),
+        Place(2, "museum", "臺北植物園", "", "", "", 25.0333, 121.5090, "botanical_garden", "outdoor",
+              facts=MappingProxyType({"hours": hours})),
+        # 縣市標籤、括號裡的說明不算名稱的一部分
+        Place(3, "tourism", "雲林布袋戲館(開放日期請見粉絲專頁)", "", "", "", 23.7100, 120.5400, "museum",
+              "indoor"),
+        Place(4, "tourism", "雲林:雲林布袋戲館", "", "", "", 23.7100, 120.5401, "museum", "indoor"),
+        # 名稱只是相近：地址或電話相同才合併
+        Place(5, "tourism", "卡滋爆米花", "新北市五股區五權七路 1 號", "", "", 25.0800, 121.4400,
+              "tourist_factory", "indoor"),
+        Place(6, "tourism", "卡滋爆米花觀光工廠樂園", "248新北市五股區五權七路1號", "", "", 25.0801, 121.4400,
+              "tourist_factory", "indoor"),
+        Place(7, "museum", "國立臺灣博物館", "臺北市中正區襄陽路2號", "", "", 25.0429, 121.5150, "museum",
+              "indoor", phone="02-2382-2566"),
+        Place(8, "museum", "國立臺灣博物館-古生物館", "臺北市中正區襄陽路25號", "", "", 25.0420, 121.5160,
+              "museum", "indoor", phone="02-2314-2699"),
+        # 名稱相同，但超過 300 公尺：不同的地方
+        Place(9, "tourism", "中山公園", "", "", "", 25.0000, 121.5000, "park", "outdoor"),
+        Place(10, "tourism", "中山公園", "", "", "", 25.0100, 121.5000, "park", "outdoor"),
+    )
+    kept, by_id = dedupe(places)
+    assert [p.id for p in kept] == [2, 3, 5, 7, 8, 9, 10]        # 資料一樣多就留 id 小的
+    assert by_id[1].id == 2 and by_id[4].id == 3 and by_id[6].id == 5 and by_id[2].id == 2
+    assert by_id[1].also == (("tourism", ""),)
+    assert by_id[7].also == () and by_id[8].also == ()
+
+
 def test_is_holiday_uses_the_office_calendar_and_knows_what_it_does_not_know():
     from apps.way_for_fun.cache import is_holiday
 

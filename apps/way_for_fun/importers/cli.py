@@ -40,7 +40,21 @@ def configure() -> None:
     config.set_current(cfg)
 
 
+def _utf8_output() -> None:
+    """輸出有中文和 ✓ ✗，編碼固定成 UTF-8，不跟著環境走；每印一行就送出去。
+
+    重新導向到檔案、或 Windows 主控台的預設編碼（cp950）時，沿用環境的編碼會在第一個表示不了的字
+    直接中斷，只印出一半。重新導向時 stdout 也會整塊緩衝，匯入跑到一半被中斷時，前面的結果會看不到。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+        except (AttributeError, ValueError):  # 被換成不是 TextIOWrapper 的物件（例如測試擷取輸出時）
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _utf8_output()
     parser = argparse.ArgumentParser(description="寶寶走走的開放資料匯入")
     parser.add_argument("source", choices=[*IMPORTERS, "all"])
     parser.add_argument("--force", action="store_true", help="不管來源有沒有更新，都重新匯入")

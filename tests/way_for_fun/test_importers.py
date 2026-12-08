@@ -9,6 +9,7 @@ from datetime import date
 
 import pytest
 
+from apps.way_for_fun import names
 from apps.way_for_fun.importers import common, holidays, museum, parent_child, tourism
 
 
@@ -67,6 +68,20 @@ def test_tourism_parse_keeps_open_places_inside_taiwan():
     assert factory.website == ""
     station = rows["A5"]
     assert station.family_place is False and station.facts["free"] is True
+
+
+@pytest.mark.parametrize("raw, shown, key", [
+    ("新北:卡滋爆米花觀光工廠樂園", "卡滋爆米花觀光工廠樂園", "卡滋爆米花觀光工廠樂園"),
+    ("台東：池上鄉農會觀光工廠金色豐收館", "池上鄉農會觀光工廠金色豐收館", "池上鄉農會觀光工廠金色豐收館"),
+    ("雲林布袋戲館(開放日期請見粉絲專頁)", "雲林布袋戲館(開放日期請見粉絲專頁)", "雲林布袋戲館"),
+    ("臺北市立動物園", "臺北市立動物園", "動物園"),
+    ("台北植物園", "台北植物園", "臺北植物園"),
+    ("新北投溫泉博物館", "新北投溫泉博物館", "新北投溫泉博物館"),     # 「新北」後面沒有冒號，不是縣市標籤
+    ("(展覽)", "(展覽)", "展覽"),                                   # 整個名稱都在括號裡：括號不拿掉
+])
+def test_county_labels_and_remarks_are_not_part_of_the_name(raw, shown, key):
+    assert names.strip_county_label(raw) == shown
+    assert names.name_key(raw) == key
 
 
 def test_tourism_zip_members_have_a_size_limit(monkeypatch):
