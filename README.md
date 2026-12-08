@@ -140,7 +140,7 @@ TEST_DATABASE_URL=postgresql://postgres@localhost:5434/amd_test .venv/bin/python
 ```
 
 - 沒設 `TEST_DATABASE_URL` 時，需要資料庫的測試會略過，其他照跑。
-- 測試開始前會清空測試資料庫的整個 public schema。兩個視窗同時跑時，各用自己的資料庫（`createdb -h localhost -p 5434 -U postgres mytest`），`TEST_DATABASE_URL` 指向它。
+- 每次跑測試都會在同一台資料庫伺服器上另外建一個 `amd_test_run_<行程編號>`，測試只用它，跑完就刪掉；`amd_test` 本身不會被寫入。所以幾個視窗或幾份 checkout 同時跑也不會互相清掉資料。中途被強制結束而留下的，下次跑時會一併刪掉。`TEST_DATABASE_URL` 不能指向正式資料庫的伺服器。
 
 ### 6. 更新套件
 
@@ -326,7 +326,7 @@ TEST_DATABASE_URL=postgresql://postgres@localhost:5434/amd_test .venv/bin/python
 ```
 
 - Without `TEST_DATABASE_URL`, the database tests are skipped and the rest still run.
-- The tests empty the test database's whole public schema first. When two windows run tests at once, give each its own database (`createdb -h localhost -p 5434 -U postgres mytest`) and point `TEST_DATABASE_URL` at it.
+- Each run creates its own `amd_test_run_<pid>` on the same database server, uses only that, and drops it at the end; `amd_test` itself is never written to. So several windows or checkouts can run the tests at once without emptying each other's data. Copies left by a run that was killed are dropped by the next run. Never point `TEST_DATABASE_URL` at a production server.
 
 ### 6. Updating packages
 
