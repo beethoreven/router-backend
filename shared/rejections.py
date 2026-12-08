@@ -36,8 +36,3 @@ class RejectionLog:
                     self._counts = Counter()
                 self._start = now
             self._counts[reason] += 1
-
-    def clear(self) -> None:
-        with self._lock:
-            self._counts = Counter()
-            self._start = time.monotonic()

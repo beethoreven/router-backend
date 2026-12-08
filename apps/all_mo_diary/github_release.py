@@ -20,7 +20,6 @@ import json
 import logging
 import secrets
 import zlib
-from typing import Iterator
 
 import requests
 

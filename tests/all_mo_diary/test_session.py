@@ -38,7 +38,7 @@ def test_bad_or_missing_id_token_is_401_json(client):
         assert resp.status_code == 401 and resp.get_json()["code"] == "invalid_token"
 
 
-def test_not_configured_is_503(monkeypatch):
+def test_not_configured_is_503():
     resp = build(environ={}).test_client().post("/all-mo-diary/api/v1/session", headers={"Authorization": "Bearer x"})
     assert resp.status_code == 503 and resp.get_json()["code"] == "not_configured"
 

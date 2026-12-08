@@ -118,7 +118,7 @@ def test_daily_counter_resets_at_taipei_midnight(monkeypatch):
 
 # ── rejections ──
 
-def test_rejections_are_summarised_per_app(caplog, monkeypatch):
+def test_rejections_are_summarised_per_app(caplog):
     all_mo_diary, other = RejectionLog("all-mo-diary", window_seconds=0), RejectionLog("other", window_seconds=1000)
     all_mo_diary.note("bad body")
     other.note("bad body")
