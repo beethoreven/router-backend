@@ -46,6 +46,7 @@ PER_APP_KEYS = (
     "LINE_CHANNEL_SECRET",
     "LINE_CHANNEL_ACCESS_TOKEN",
     "DRY_RUN_KEY",  # mama-stocker
+    "GOOGLE_MAPS_API_KEY",  # way-for-fun
 )
 
 # Keys that must differ between apps. Two apps on one database would mix their tables.
