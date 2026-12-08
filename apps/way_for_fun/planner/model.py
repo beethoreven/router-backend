@@ -82,6 +82,8 @@ class TravelTable:
     modes: tuple[str, ...]                                     # 使用者勾的：drive / bus / metro / walk
     legs: dict[tuple[str, int, int], LegTime] = field(default_factory=dict)
     banned: set[tuple[str, int, int]] = field(default_factory=set)   # 逐段驗證後確定不能用的
+    # 大眾運輸在某個出發分鐘找不到只用所選方式的路線：(交通方式, 起點, 終點, 出發分鐘)；只有那個時間不能用
+    banned_at: set[tuple[str, int, int, int]] = field(default_factory=set)
     # 大眾運輸那一段的捷運電梯時間（每次進站、轉乘、出站 3 分）。驗證後依實際搭了幾段捷運寫進來；
     # 還沒驗證的段落，有勾捷運就先估一進一出 6 分。
     metro_extra: dict[tuple[int, int], int] = field(default_factory=dict)

@@ -36,6 +36,7 @@ class Checked:
     reason: str = ""
     route: routing.TransitRoute | None = None
     departure: datetime | None = None
+    calls: int = 1          # 這次驗證實際打了幾次 Compute Routes（捷運找不到時會多查一次 RAIL）
 
 
 def at(day: date, minutes: int) -> datetime:
@@ -102,14 +103,17 @@ class Verifier:
             request_modes = modes_mod.request_transit_modes(allowed)
             routes = routing.transit_routes(origin, dest, future, request_modes, deadline=self.deadline)
             best, seconds, reason = _best_transit(routes, allowed, future)
+            calls = 1
             if best is None and "metro" in allowed:
+                calls = 2
                 retry = routing.transit_routes(origin, dest, future, modes_mod.METRO_RAIL_RETRY,
                                                deadline=self.deadline)
                 best, seconds, reason2 = _best_transit(retry, allowed, future)
                 reason = reason2 if retry else reason
             if best is None:
-                return Checked(False, reason=reason or "找不到只用所選交通方式的路線")
-            return Checked(True, max(1, math.ceil(seconds / 60)), best.meters, route=best, departure=future)
+                return Checked(False, reason=reason or "找不到只用所選交通方式的路線", calls=calls)
+            return Checked(True, max(1, math.ceil(seconds / 60)), best.meters, route=best, departure=future,
+                           calls=calls)
 
         return run
 
@@ -122,6 +126,16 @@ class Verifier:
                     return False
         return True
 
+    def known(self, plan: Plan) -> dict[tuple[int, int], Checked]:
+        """已經驗證過、而且時間跟行程用的一致的段落（沒驗證完的行程，也把確定的那幾段標成已確認）。"""
+        out = {}
+        for li, leg in enumerate(plan.legs):
+            for si, (seg, t) in enumerate(leg.timed()):
+                c = self.cache.get(self._key(seg, t))
+                if c is not None and c.ok and c.minutes == seg.minutes:
+                    out[(li, si)] = c
+        return out
+
     def check(self, plan: Plan) -> dict[tuple[int, int], Checked]:
         """{(第幾段, 段內第幾小段): Checked}。呼叫失敗（逾時、Google 出錯）時丟 GoogleError。"""
         todo: list[tuple[tuple[int, int], tuple, Segment, int]] = []
@@ -133,15 +147,18 @@ class Verifier:
             if key not in self.cache and key not in missing:
                 missing[key] = (seg, t)
         if missing:
-            if self.calls + len(missing) > MAX_CALLS:
+            # 大眾運輸有勾捷運時一段最多打 2 次（捷運找不到會再查一次 RAIL），先用最多的次數算預算
+            worst = sum(2 if seg.mode == TRANSIT and "metro" in self.table.modes else 1 for seg, _ in missing.values())
+            if self.calls + worst > MAX_CALLS:
                 # 一個請求最多打這麼多次 Compute Routes：超過就用估計值回答（標示無法確認），不讓費用沒有上限
                 raise GoogleError("budget")
             results = parallel([self._job(seg, t) for seg, t in missing.values()], self.deadline,
                                at_most=AT_MOST)
-            self.calls += len(missing)
             for key, result in zip(missing, results):
                 if isinstance(result, GoogleError):
+                    self.calls += worst      # 不知道打了幾次，照最多算
                     raise result
+                self.calls += result.calls
                 self.cache[key] = result
         return {pos: self.cache[key] for pos, key, _, _ in todo}
 
@@ -149,10 +166,16 @@ class Verifier:
         """把驗證結果寫回交通時間表。回傳有沒有任何一段被判定不能用。"""
         banned = False
         for (li, si), c in checked.items():
-            seg = plan.legs[li].segments[si]
+            seg, t = plan.legs[li].timed()[si]
             key = (seg.mode, seg.frm, seg.to)
             if not c.ok:
-                self.table.banned.add(key)
+                failed_before = any(k[:3] == key for k in self.table.banned_at)
+                if seg.mode == TRANSIT and not failed_before:
+                    # 大眾運輸找不到路線可能只是那個時間沒有車：第一次只排除那個出發分鐘，換個時間再試；
+                    # 換了時間還是找不到，才當成這一段只用所選方式到不了
+                    self.table.banned_at.add(key + (t,))
+                else:
+                    self.table.banned.add(key)
                 banned = True
             else:
                 self.table.legs[key] = LegTime(c.minutes, c.meters)

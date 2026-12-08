@@ -23,7 +23,7 @@ from urllib.parse import quote
 from shared import timeutil
 from shared.payload import PayloadError
 
-from .. import age, config, geo, modes as modes_mod, sources
+from .. import age, config, geo, inputs, modes as modes_mod, sources
 from ..google_maps import routing
 from ..google_maps.client import Deadline, GoogleError, parallel
 from . import diagnose, routine as routine_mod, search as search_mod, stops as stops_mod
@@ -34,7 +34,6 @@ from .verify import Verifier, at, transit_details
 log = logging.getLogger(__name__)
 
 MAX_ROUNDS = 5            # 有一段不能用而重新搜尋的輪數
-MAX_RECHECKS = 3          # 同一個行程因為時間移動而重新驗證的次數
 ALTERNATIVES = 2
 WALK_PAIR_STRAIGHT_METERS = 1000
 
@@ -167,7 +166,7 @@ def timeline(plan: Plan, stops: dict[int, Stop], points, table: TravelTable, ver
             }
             if seg.mode == TRANSIT and c is not None and c.ok:
                 seg_item["transit"] = transit_details(c.route)
-            if seg.mode == WALK and not seg.walkable:
+            if seg.mode == WALK:          # 「步行即可」也是 Google 的步行路線，一樣要附 Beta 警語
                 seg_item["note"] = NOTE_WALK_BETA
             segs.append(seg_item)
         fetch = len(leg.segments) == 2
@@ -263,14 +262,10 @@ def plan(snapshot: dict, req: PlanRequest, *, now: datetime | None = None) -> di
                                                   weekday=weekday)
             return [found] if found else []
 
-        try:
-            best, verified, found, unverified = settle(candidates, verifier, stops, table, req.routine, limits,
-                                                       weekday, pin=req.pin is not None)
-        except GoogleError as exc:
-            # 驗證時 Google 出錯、時間用完或超過每個請求的呼叫上限：用估計值回答，並標示「無法確認」
-            log.info("[way-for-fun] plan verification stopped: %s", exc.kind)
-            found = candidates()
-            best, verified, unverified = (found[0] if found else None), {}, True
+        best, verified, found, unverified, fail = settle(candidates, verifier, stops, table, req.routine, limits,
+                                                         weekday, pin=req.pin is not None)
+        if best is None and req.pin is not None:
+            pin_code = pin_code or fail
         if best is not None:
             alternatives = distinct_alternatives(best, found)
     if best is None:
@@ -285,7 +280,7 @@ def plan(snapshot: dict, req: PlanRequest, *, now: datetime | None = None) -> di
 
     if unverified:
         notes.append(NOTE_UNVERIFIED)
-    if any(s.mode == WALK and not s.walkable for leg in best.legs for s in leg.segments):
+    if any(s.mode == WALK for leg in best.legs for s in leg.segments):
         notes.append(NOTE_WALK_BETA)
     if any(s.mode == TRANSIT for leg in best.legs for s in leg.segments) and "bus" in req.modes:
         notes.append(NOTE_BUS)
@@ -309,49 +304,65 @@ def plan(snapshot: dict, req: PlanRequest, *, now: datetime | None = None) -> di
 def settle(candidates, verifier: Verifier, stops, table, routine, limits, weekday, *, pin: bool):
     """搜尋 → 逐段驗證 → 驗證後的時間寫回 → 重算；直到行程裡每一段都用「它實際的出發時間」驗證過。
 
-    - 某一段不能用（例如只有台鐵）：標成不能用，重新搜尋（最多 MAX_ROUNDS 輪）。
-    - 重算後後面的段落時間移動了：用新的出發時間再驗證那幾段（Verifier 依 15 分一格快取，沒變的不再呼叫）。
+    - 某一段不能用（例如只有台鐵）：開車、走路標成那一段不能用；大眾運輸只排除那個出發分鐘。重新搜尋
+      （最多 MAX_ROUNDS 輪）。
+    - 重算後後面的段落時間移動了：用新的出發時間再驗證那幾段（每段移動一次，最多「段數 + 2」次；
+      Verifier 有每個請求的呼叫上限）。
     - 照驗證後的時間排不下去：重新搜尋（時間表已經更新）。
     - pin：不改順序和交通方式，排不下去就是排不出來。
-    輪數用完時再搜尋一次（時間表已排除不能用的段落）：搜尋到的行程如果每一段都已經驗證過就採用；
-    都沒有驗證完時，採用第一名但標示「無法確認」，不因為驗證輪數用完就說排不出來。
-    回傳 (行程或 None, 驗證結果, 最後一次的候選清單, 是否沒驗證完)。Google 出錯時丟 GoogleError。
+    沒驗證完（輪數或呼叫上限用完、Google 出錯、CPU 預算用完使重新搜尋找不到東西）時，不說排不出來：
+    用目前的時間表重算之前找到的方案，採用第一個還排得進去的，標示「無法確認」，已經確認的段落照樣標示。
+    回傳 (行程或 None, 已確認的段落, 候選清單, 是否沒驗證完, 排不出來的原因代碼)。
     """
-    found: list[Plan] = []
-    for _ in range(MAX_ROUNDS):
+    last_found: list[Plan] = []
+    fail = ""
+
+    def fallback():
+        for p in last_found:
+            again, _code = search_mod.simulate(stops, table, routine, limits, p.order, p.choices(), p.depart,
+                                               weekday=weekday)
+            if again is not None:
+                return again, verifier.known(again), last_found, True, ""
+        return None, {}, last_found, False, fail
+
+    try:
+        for _ in range(MAX_ROUNDS):
+            found = candidates()
+            if not found:
+                return (None, {}, [], False, fail) if pin else fallback()
+            last_found = found
+            plan = found[0]
+            for _ in range(len(plan.legs) + 2):
+                checked = verifier.check(plan)
+                if verifier.apply(plan, checked):
+                    fail, plan = "MODE_UNREACHABLE", None      # 有一段不能用：重新搜尋
+                    break
+                again, code = search_mod.simulate(stops, table, routine, limits, plan.order, plan.choices(),
+                                                  plan.depart, weekday=weekday)
+                if again is None:
+                    fail, plan = code, None                     # 照實際時間排不下去：重新搜尋
+                    break
+                if verifier.covered(again):
+                    return again, verifier.check(again), found, False, ""
+                plan = again
+            if plan is not None:
+                return plan, verifier.known(plan), found, True, ""   # 時間一直移動、沒驗證完
+            if pin:
+                return None, {}, found, False, fail
         found = candidates()
-        if not found:
-            return None, {}, found, False
-        plan = found[0]
-        for _ in range(MAX_RECHECKS):
-            checked = verifier.check(plan)
-            if verifier.apply(plan, checked):
-                plan = None          # 有一段不能用：重新搜尋
-                break
-            again, _code = search_mod.simulate(stops, table, routine, limits, plan.order, plan.choices(),
-                                               plan.depart, weekday=weekday)
-            if again is None:
-                plan = None          # 照實際時間排不下去：重新搜尋
-                break
-            if verifier.covered(again):
-                return again, verifier.check(again), found, False
-            plan = again
-        if pin:
-            if plan is None:
-                return None, {}, found, False
-            return plan, {}, found, True     # 時間一直移動、沒驗證完：用估計值並標示
-        if plan is not None:
-            return plan, {}, found, True
-    found = candidates()
-    for plan in found:
-        if verifier.covered(plan):
-            again, _code = search_mod.simulate(stops, table, routine, limits, plan.order, plan.choices(),
-                                               plan.depart, weekday=weekday)
-            if again is not None and verifier.covered(again):
-                return again, verifier.check(again), found, False
-    if found:
-        return found[0], {}, found, True
-    return None, {}, found, False
+        if found:
+            last_found = found
+        for plan in found:
+            if verifier.covered(plan):
+                again, _code = search_mod.simulate(stops, table, routine, limits, plan.order, plan.choices(),
+                                                   plan.depart, weekday=weekday)
+                if again is not None and verifier.covered(again):
+                    return again, verifier.check(again), found, False, ""
+        return fallback()
+    except GoogleError as exc:
+        # 驗證時 Google 出錯、時間用完或超過每個請求的呼叫上限：用估計值回答，並標示「無法確認」
+        log.info("[way-for-fun] plan verification stopped: %s", exc.kind)
+        return fallback()
 
 
 def distinct_alternatives(best: Plan, found: list[Plan]) -> list[Plan]:
@@ -399,11 +410,14 @@ def infeasible(stops, table, req: PlanRequest, limits, weekday, snapshot, today,
     if not any(r["code"] in blocking for r in reasons):
         reasons += diagnose.overall(stops, table, req.routine, limits, weekday)
     finder = diagnose.next_open_day_finder(lambda day: _reopen(stops, day, snapshot, google_details, today),
-                                           req.day, today + timedelta(days=100))
+                                           req.day, today + timedelta(days=inputs.MAX_DAYS_AHEAD))
     soonest = req.routine.wake
     if req.day == now.astimezone(timeutil.TAIPEI).date():
         soonest = max(soonest, earliest_depart(replace(req, routine=replace(req.routine, earliest_depart=0)), now))
     sugg = diagnose.suggestions(stops, table, req.routine, limits, weekday, finder, soonest)
+    if not reasons and search_mod.out_of_time(limits):
+        reasons.append(diagnose._r("NO_FEASIBLE_PLAN", [],
+                                   "這次計算時間不夠，還沒找到排法；可以減少地點或交通方式再試一次"))
     if not reasons:
         reasons.append(diagnose._r("NO_FEASIBLE_PLAN", [],
                                    "找不到同時符合交通方式、營業時間、交通上限和到家時間的排法"))

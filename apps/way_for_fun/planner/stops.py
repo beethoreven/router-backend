@@ -84,7 +84,7 @@ def parse(raw) -> list[StopRequest]:
 
 def _valid_key(key: str) -> bool:
     if key.startswith("od:"):
-        return key[3:].isdigit() and len(key) <= 15
+        return key[3:].isascii() and key[3:].isdigit() and len(key) <= 15
     if key.startswith("g:"):
         return bool(PLACE_ID.fullmatch(key[2:]))
     return False

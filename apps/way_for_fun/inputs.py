@@ -13,7 +13,7 @@ from shared.payload import PayloadError, read_json
 from . import age, geo, modes
 from .google_maps import places as gplaces
 
-MAX_DAYS_AHEAD = 100     # Google 大眾運輸能查的最遠日期
+MAX_DAYS_AHEAD = 99      # Google 大眾運輸的出發時間最遠 100 天；當天的出門時間可能比現在晚，所以留一天
 MAX_INPUT_CHARS = 100
 
 

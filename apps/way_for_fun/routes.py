@@ -126,7 +126,8 @@ def register(app: Flask, limiter: Limiter) -> None:
         except GoogleError:
             plan_quota.give_back(SITE)
             return _google_unavailable()
-        except PayloadError:
+        except Exception:
+            # 輸入錯誤或程式錯誤都不算用掉今天的次數（不然壞掉的請求會把全站的次數吃光）
             plan_quota.give_back(SITE)
             raise
 

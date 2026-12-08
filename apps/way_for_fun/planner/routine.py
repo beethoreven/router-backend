@@ -156,8 +156,10 @@ def blocks(plan: Plan, stops: dict[int, Stop], routine: Routine) -> list[Block]:
                 out.append(Block(prev_end, t, "fetch"))   # 回到停車處、把寶寶放上汽座
             out.append(Block(t, t + seg.minutes, seg.mode))
             prev_end = t + seg.minutes
-        if leg.arrive > prev_end:
-            out.append(Block(prev_end, leg.arrive, "fetch"))
+        if leg.arrive > prev_end and len(out) > 1:
+            # 回家開車多留的 10%：算在開車裡（不是回去取車）
+            last = out[-1]
+            out[-1] = Block(last.start, leg.arrive, last.kind, last.setting, last.stop, last.nursing, last.name)
         if leg.to in visits:
             v = visits[leg.to]
             s = stops[leg.to]

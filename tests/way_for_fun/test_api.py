@@ -37,8 +37,8 @@ def test_recommend_dates_up_to_100_days_ahead(client, fake_google):
     today = timeutil.taipei_today()
     too_far = client.post("/api/recommend", json=_recommend_body(date=(today + timedelta(days=101)).isoformat()))
     assert too_far.status_code == 400
-    # 100 天內的日期通過檢查；這個測試沒有資料庫，所以停在「資料還在載入」。
-    ok = client.post("/api/recommend", json=_recommend_body(date=(today + timedelta(days=100)).isoformat()))
+    # 99 天內的日期通過檢查；這個測試沒有資料庫，所以停在「資料還在載入」。
+    ok = client.post("/api/recommend", json=_recommend_body(date=(today + timedelta(days=99)).isoformat()))
     assert ok.status_code == 503 and ok.get_json()["code"] == "data_unavailable"
 
 

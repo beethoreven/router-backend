@@ -1,6 +1,6 @@
 """搜尋最好的行程（SPEC 4.1 第 4 步、4.2、4.4）。
 
-窮舉地點順序（最多 6! = 720 種）× 出門時間（先 60 分一格，再在最好的附近細到 30、15 分）。每種順序用
+窮舉地點順序（最多 6! = 720 種）× 出門時間（先 30 分一格，再在最好的附近細到 15 分）。每種順序用
 「車子在哪裡」決定每一段能用哪些交通方式：
 - 開車：只有車就在目前這個點時才能開，開完車跟著人到下一個點。
 - 公車／捷運、走路：車子不動（留在原地）。
@@ -29,8 +29,8 @@ from .model import (ARRIVE_BUFFER, DEPART_BUFFER, DRIVE, FETCH_CAR_BUFFER, HOME,
                     Leg, Plan, Routine, Segment, Stop, TravelTable, Visit)
 from . import routine as routine_mod
 
-COARSE_STEP = 60
-REFINE_STEPS = (30, 15)       # 在最好的出門時間附近再細分
+COARSE_STEP = 30
+REFINE_STEPS = (15,)          # 在最好的出門時間附近再細分（SPEC 4.1：先 30 分一格，再細到 15 分）
 KEEP_PER_STATE = 4
 KEEP_COMPLETE = 40
 POOL = 120                    # 完整行程先用粗略成本留這麼多個，再挑 KEEP_COMPLETE 個算作息分數
@@ -157,6 +157,11 @@ def advance(state: State, b: int, segments: tuple[Segment, ...], car_after: int 
     slack = home_slack(segments) if b == HOME else 0
     arrive = depart + minutes + extra + slack
     leg = Leg(state.here, b, segments, depart, arrive, slack)
+    if table.banned_at:
+        # 大眾運輸在某個出發分鐘驗證過沒有只用所選方式的路線：只有那個時間不能用，別的時間照樣試
+        for seg, t in leg.timed():
+            if (seg.mode, seg.frm, seg.to, t) in table.banned_at:
+                raise Reject("MODE_UNREACHABLE")
     car = b if car_after is not None and car_after == b else car_after
     if b == HOME:
         if arrive > limits.latest_home:
@@ -201,6 +206,11 @@ def _prune(states: list[State]) -> list[State]:
             front.append(s)
             if len(front) == KEEP_PER_STATE:
                 break
+        # 依成本只留幾個時，時間最早、交通最少的那個一定要留：後面的最後入場、場次、到家時間、240 分
+        # 看的是這兩個，剪掉它可能讓唯一排得進去的走法消失
+        for extra in (min(group, key=lambda s: (s.clock, s.cost)), min(group, key=lambda s: (s.travel, s.cost))):
+            if all(extra is not f for f in front):
+                front.append(extra)
         kept.extend(front)
     return kept
 

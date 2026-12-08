@@ -41,7 +41,7 @@ def test_shifted_segments_are_verified_at_their_new_departure_time():
     t = table(("drive",))
     # 早上的開車比估計慢很多，後面每一段都會往後移；下午的時間又不一樣
     v = FakeVerifier(t, lambda seg, depart: 45 if depart < 11 * 60 else 25)
-    best, verified, _found, unverified = settle([stop(1), stop(2)], t, v)
+    best, verified, _found, unverified, _fail = settle([stop(1), stop(2)], t, v)
     assert best is not None and not unverified
     for li, leg in enumerate(best.legs):
         for si, (seg, depart) in enumerate(leg.timed()):
@@ -52,7 +52,7 @@ def test_running_out_of_rounds_still_answers_instead_of_saying_infeasible():
     t = table(("drive", "walk"), {DRIVE: 20, WALK: 40})
     # 開車的每一段都不能用（例如 Google 找不到路線），只剩走路：要找到全走路的行程
     v = FakeVerifier(t, lambda seg, depart: 40, ok=lambda seg: seg.mode != DRIVE)
-    best, _verified, _found, unverified = settle([stop(1), stop(2)], t, v)
+    best, _verified, _found, unverified, _fail = settle([stop(1), stop(2)], t, v)
     assert best is not None
     assert {s.mode for leg in best.legs for s in leg.segments} == {WALK}
     assert not unverified

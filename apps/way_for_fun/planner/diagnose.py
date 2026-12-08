@@ -120,6 +120,8 @@ def per_stop(stops: dict[int, Stop], table: TravelTable, routine: Routine, limit
             reasons.append(_r("SESSION_CONFLICT", [s.key],
                               f"{s.name}：預約的場次 {fmt(s.booked[0])} 開始，最快 {fmt(earliest_arrival)} 才到得了"))
             continue
+        if s.booked is not None:
+            continue    # 有預約場次就照場次（跟搜尋一樣，不看一般的最後入場）
         cutoff = s.last_entry if s.last_entry is not None else (s.spans[-1][1] - s.min_stay if s.spans else None)
         if cutoff is not None and earliest_arrival > cutoff:
             word = "停止入場" if s.last_entry is not None else "關門前來不及停留"
