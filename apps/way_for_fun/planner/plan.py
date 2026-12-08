@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from typing import Callable
@@ -30,6 +31,8 @@ from .model import DRIVE, HOME, LIMIT_MINUTES, TRANSIT, WALK, LegTime, Plan, Rou
 from .routine import fmt
 from .verify import Verifier, at, transit_details
 
+log = logging.getLogger(__name__)
+
 MAX_ROUNDS = 5            # 有一段不能用而重新搜尋的輪數
 MAX_RECHECKS = 3          # 同一個行程因為時間移動而重新驗證的次數
 ALTERNATIVES = 2
@@ -42,6 +45,8 @@ NOTE_ASSUMED = "部分地點不知道營業時間，用了類別的一般時間�
 NOTE_ESTIMATE_ALT = "其他方案的交通時間是估計值，選了之後會重新確認。"
 NOTE_DISCLAIMER = "作息建議來自醫院和育兒網站的一般建議，不是醫療建議，請依寶寶的實際狀況調整。"
 NOTE_UNVERIFIED = "部分路段暫時無法向 Google 確認，先用估計值。"
+NOTE_PARTIAL = "這次計算時間不夠，只比較了部分排法，結果或建議可能不是最好的。"
+CPU_SECONDS = 8          # 一個請求的搜尋與診斷最多用這麼多秒（共用程序，不能一直佔著 CPU）
 
 MAPS_TRAVEL_MODE = {DRIVE: "driving", TRANSIT: "transit", WALK: "walking"}
 SEG_LABEL = {DRIVE: "開車", WALK: "走路"}
@@ -230,7 +235,8 @@ def plan(snapshot: dict, req: PlanRequest, *, now: datetime | None = None) -> di
         return {**base, "status": "infeasible", "reasons": reasons, "suggestions": [],
                 "message": "規劃不出來：" + reasons[0]["message"] + "。", "notes": []}
 
-    limits = search_mod.Limits(earliest_depart=start, latest_home=req.routine.latest_home)
+    limits = search_mod.Limits(earliest_depart=start, latest_home=req.routine.latest_home,
+                               stop_at=search_mod.cpu_budget(CPU_SECONDS))
     points = {HOME: (req.lat, req.lng)} | {i: (s.lat, s.lng) for i, s in stops.items()}
     departure = max(at(req.day, start), now + timedelta(minutes=5))
     table = build_table(points, req.modes, departure, deadline)
@@ -260,15 +266,22 @@ def plan(snapshot: dict, req: PlanRequest, *, now: datetime | None = None) -> di
         try:
             best, verified, found, unverified = settle(candidates, verifier, stops, table, req.routine, limits,
                                                        weekday, pin=req.pin is not None)
-        except GoogleError:
-            # 驗證時 Google 出錯：用估計值回答，並標示「無法確認」
+        except GoogleError as exc:
+            # 驗證時 Google 出錯、時間用完或超過每個請求的呼叫上限：用估計值回答，並標示「無法確認」
+            log.info("[way-for-fun] plan verification stopped: %s", exc.kind)
             found = candidates()
             best, verified, unverified = (found[0] if found else None), {}, True
         if best is not None:
             alternatives = distinct_alternatives(best, found)
     if best is None:
-        return {**base, **infeasible(stops, table, req, limits, weekday, snapshot, today, now, google_details,
-                                     pin_code), "notes": notes, "attribution": [sources.GOOGLE]}
+        answer = infeasible(stops, table, req, limits, weekday, snapshot, today, now, google_details, pin_code)
+        if search_mod.out_of_time(limits):
+            log.info("[way-for-fun] plan search ran out of CPU time")
+            notes.append(NOTE_PARTIAL)
+        return {**base, **answer, "notes": notes, "attribution": [sources.GOOGLE]}
+    if search_mod.out_of_time(limits):
+        log.info("[way-for-fun] plan search ran out of CPU time")
+        notes.append(NOTE_PARTIAL)
 
     if unverified:
         notes.append(NOTE_UNVERIFIED)

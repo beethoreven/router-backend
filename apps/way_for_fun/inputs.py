@@ -78,6 +78,6 @@ def session_token(data: dict, required: bool) -> str | None:
 
 def place_id(data: dict) -> str:
     value = data.get("place_id")
-    if not isinstance(value, str) or not gplaces.PLACE_ID.match(value):
+    if not isinstance(value, str) or not gplaces.PLACE_ID.fullmatch(value):
         raise PayloadError("place_id 格式不對")
     return value

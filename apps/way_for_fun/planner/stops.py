@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from datetime import date
@@ -22,6 +23,8 @@ from ..google_maps.client import Deadline, GoogleError, parallel
 from ..google_maps.places import PLACE_ID
 from .model import Stop
 from .routine import _time
+
+log = logging.getLogger(__name__)
 
 MAX_STOPS = 6
 MIN_STAY, MAX_STAY = 15, 480
@@ -83,7 +86,7 @@ def _valid_key(key: str) -> bool:
     if key.startswith("od:"):
         return key[3:].isdigit() and len(key) <= 15
     if key.startswith("g:"):
-        return bool(PLACE_ID.match(key[2:]))
+        return bool(PLACE_ID.fullmatch(key[2:]))
     return False
 
 
@@ -175,7 +178,8 @@ def match_google(name: str, address: str, lat: float, lng: float, *, deadline: D
         if not ids:
             return None
         d = gdetails.details(ids[0], deadline=deadline)
-    except GoogleError:
+    except GoogleError as exc:
+        log.info("[way-for-fun] open-data hours lookup failed: %s", exc.kind)
         return None
     if d is None or not names.similar_names(name, d.name):
         return None
@@ -195,7 +199,7 @@ def build(requests: list[StopRequest], snapshot: dict, months: int, day: date, t
     fetched: dict[str, gdetails.PlaceDetails | None] = {}
     if google_keys:
         results = parallel([(lambda pid=pid: gdetails.details(pid, deadline=deadline)) for pid in google_keys],
-                           deadline)
+                           deadline, at_most=3)
         for pid, result in zip(google_keys, results):
             if isinstance(result, GoogleError):
                 if result.kind == "http" and result.status in (400, 404):
@@ -215,7 +219,7 @@ def build(requests: list[StopRequest], snapshot: dict, months: int, day: date, t
     matched: dict[str, gdetails.PlaceDetails | None] = {}
     if unknown:
         jobs = [(lambda a=args: match_google(*a, deadline=deadline)) for args in unknown.values()]
-        for key, result in zip(unknown, parallel(jobs, deadline)):
+        for key, result in zip(unknown, parallel(jobs, deadline, at_most=3)):
             matched[key] = None if isinstance(result, GoogleError) else result
     stops: dict[int, Stop] = {}
     missing: list[str] = []

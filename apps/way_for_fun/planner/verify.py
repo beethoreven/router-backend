@@ -24,6 +24,10 @@ from ..google_maps.client import Deadline, GoogleError, parallel
 from .model import DRIVE, METRO_ELEVATOR_MINUTES, TRANSIT, WALK, LegTime, Plan, Segment, TravelTable
 
 
+MAX_CALLS = 30      # 一個排行程請求最多驗證幾段（Compute Routes 次數）
+AT_MOST = 4         # 一次最多同時佔用幾條共用的 Google 執行緒
+
+
 @dataclass(frozen=True)
 class Checked:
     ok: bool
@@ -70,6 +74,10 @@ class Verifier:
         self.calls = 0
 
     def _key(self, seg: Segment, depart: int) -> tuple:
+        # 大眾運輸的時間包含等某一班車，同一個 15 分格子裡晚幾分出發可能趕不上那班：用實際的出發分鐘。
+        # 開車、走路跟出發時間關係小，15 分一格共用。
+        if seg.mode == TRANSIT:
+            return (seg.mode, seg.frm, seg.to, depart)
         return (seg.mode, seg.frm, seg.to, depart // 15)
 
     def _job(self, seg: Segment, depart: int):
@@ -125,7 +133,11 @@ class Verifier:
             if key not in self.cache and key not in missing:
                 missing[key] = (seg, t)
         if missing:
-            results = parallel([self._job(seg, t) for seg, t in missing.values()], self.deadline)
+            if self.calls + len(missing) > MAX_CALLS:
+                # 一個請求最多打這麼多次 Compute Routes：超過就用估計值回答（標示無法確認），不讓費用沒有上限
+                raise GoogleError("budget")
+            results = parallel([self._job(seg, t) for seg, t in missing.values()], self.deadline,
+                               at_most=AT_MOST)
             self.calls += len(missing)
             for key, result in zip(missing, results):
                 if isinstance(result, GoogleError):

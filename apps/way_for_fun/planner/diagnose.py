@@ -22,7 +22,7 @@ from typing import Callable
 from .. import modes as modes_mod
 from .model import HOME, LIMIT_MINUTES, Routine, Stop, TravelTable
 from .routine import fmt
-from .search import Limits, relaxed, search
+from .search import Limits, out_of_time, relaxed, search
 
 MAX_SUGGESTIONS = 3
 DATE_LOOKAHEAD = 30
@@ -136,9 +136,15 @@ def overall(stops: dict[int, Stop], table: TravelTable, routine: Routine, limits
     """放寬限制找「最接近可行」的排法，說明差多少。"""
     reasons = []
     loose = relaxed(limits, travel=10 ** 6, latest_home=24 * 60 - 1)
-    found = search(stops, table, routine, loose, weekday=weekday).plans
+    result = search(stops, table, routine, loose, weekday=weekday)
+    found = result.plans
+    if not found and result.truncated:
+        return reasons          # CPU 預算用完：不下結論（回應會說明建議可能不完整）
     if not found:
-        shortest = search(stops, table, routine, relaxed(loose, min_stay_only=True), weekday=weekday).plans
+        shortest_result = search(stops, table, routine, relaxed(loose, min_stay_only=True), weekday=weekday)
+        shortest = shortest_result.plans
+        if not shortest and shortest_result.truncated:
+            return reasons
         if shortest:
             # 照想停留的時間排不進營業時間，但縮短停留就排得進去（建議裡會有「停留縮到最短」）
             reasons.append(_r("STAY_TOO_SHORT", [s.key for s in stops.values()],
@@ -147,8 +153,11 @@ def overall(stops: dict[int, Stop], table: TravelTable, routine: Routine, limits
     if not found:
         # 連交通上限、到家時間都放掉、停留縮到最短還是排不出來：看是營業時間的問題，還是地點之間根本串不起來
         all_day = {i: replace(s, spans=((0, 24 * 60),), last_entry=None, booked=None) for i, s in stops.items()}
-        if search(all_day, table, routine, relaxed(loose, earliest_depart=0, min_stay_only=True),
-                  weekday=weekday).plans:
+        all_day_result = search(all_day, table, routine, relaxed(loose, earliest_depart=0, min_stay_only=True),
+                                weekday=weekday)
+        if not all_day_result.plans and all_day_result.truncated:
+            return reasons
+        if all_day_result.plans:
             reasons.append(_r("STAY_TOO_SHORT", [s.key for s in stops.values()],
                               "營業時間內放不下每個地點的停留時間（就算縮到最短也一樣）"))
         else:
@@ -173,8 +182,8 @@ def suggestions(stops: dict[int, Stop], table: TravelTable, routine: Routine, li
     out: list[dict] = []
 
     def feasible(subset: dict[int, Stop], lim: Limits = limits):
-        if not subset:
-            return None
+        if not subset or out_of_time(limits):
+            return None          # CPU 預算用完就不再試新的建議
         found = search(subset, table, routine, lim, weekday=weekday).plans
         return found[0] if found else None
 
@@ -193,7 +202,7 @@ def suggestions(stops: dict[int, Stop], table: TravelTable, routine: Routine, li
                                                                 if j not in removed):
                 continue   # 還有可有可無的沒拿，先不動必去的
             tried += 1
-            if tried > 15:
+            if tried > 15 or out_of_time(limits):
                 break
             plan = feasible({i: s for i, s in stops.items() if i not in removed})
             if plan is not None:

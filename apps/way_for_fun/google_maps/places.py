@@ -79,7 +79,7 @@ def _place(item) -> GooglePlace | None:
     place_id = item.get("id")
     loc = item.get("location") or {}
     lat, lng = loc.get("latitude"), loc.get("longitude")
-    if not isinstance(place_id, str) or not PLACE_ID.match(place_id) or not geo.valid_coordinate(lat, lng):
+    if not isinstance(place_id, str) or not PLACE_ID.fullmatch(place_id) or not geo.valid_coordinate(lat, lng):
         return None
     if item.get("businessStatus") in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY"):
         return None
@@ -160,7 +160,7 @@ def autocomplete(text: str, session_token: str, *, deadline: Deadline) -> list[d
     result = []
     for s in suggestions if isinstance(suggestions, list) else []:
         p = s.get("placePrediction") if isinstance(s, dict) else None
-        if not isinstance(p, dict) or not isinstance(p.get("placeId"), str) or not PLACE_ID.match(p["placeId"]):
+        if not isinstance(p, dict) or not isinstance(p.get("placeId"), str) or not PLACE_ID.fullmatch(p["placeId"]):
             continue
         fmt = p.get("structuredFormat") if isinstance(p.get("structuredFormat"), dict) else {}
         text_all = _text(p.get("text"))

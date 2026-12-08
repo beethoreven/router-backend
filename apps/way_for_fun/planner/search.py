@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import heapq
 import math
-from dataclasses import dataclass, replace
+import time
+from dataclasses import dataclass, field, replace
 from typing import Iterator
 
 from .model import (ARRIVE_BUFFER, DEPART_BUFFER, DRIVE, FETCH_CAR_BUFFER, HOME, HOME_DRIVE_SLACK, LIMIT_MINUTES,
@@ -42,6 +43,21 @@ class Limits:
     latest_home: int
     travel: int = LIMIT_MINUTES
     min_stay_only: bool = False   # 診斷用：停留都縮到最短
+    # CPU 預算：這條執行緒的 CPU 時間（time.thread_time()）超過這個值就停止搜尋，回傳目前找到的。
+    # 用 CPU 時間而不是牆上時間：等 Google 回應的時間不算，驗證很慢時後面的搜尋才不會被誤砍。
+    stop_at: float | None = field(default=None, compare=False)
+
+
+def cpu_budget(seconds: float) -> float:
+    return time.thread_time() + seconds
+
+
+def out_of_time(limits: Limits) -> bool:
+    return limits.stop_at is not None and time.thread_time() > limits.stop_at
+
+
+class _OutOfTime(Exception):
+    pass
 
 
 @dataclass(slots=True)
@@ -206,6 +222,7 @@ class SearchResult:
     plans: list[Plan]
     rejects: dict[str, int]
     explored: int
+    truncated: bool = False       # CPU 預算用完，只比較了部分排法
 
 
 def search(stops: dict[int, Stop], table: TravelTable, routine: Routine, limits: Limits, *, weekday: bool,
@@ -240,8 +257,13 @@ def search(stops: dict[int, Stop], table: TravelTable, routine: Routine, limits:
     def reject(code: str) -> None:
         rejects[code] = rejects.get(code, 0) + 1
 
+    calls = 0
+
     def dfs(states: list[State], remaining: frozenset[int], depart: int) -> None:
-        nonlocal explored, counter
+        nonlocal explored, counter, calls
+        calls += 1
+        if calls % 256 == 0 and out_of_time(limits):
+            raise _OutOfTime
         if not remaining:
             for s in states:
                 for segments, car_after, extra in options(s.here, HOME, s.car, True):
@@ -292,17 +314,23 @@ def search(stops: dict[int, Stop], table: TravelTable, routine: Routine, limits:
     def best_depart() -> int | None:
         return max(pool)[3] if pool else None
 
-    if departs is None:
-        # 出門時間從最早出門一路試到最晚到家前 30 分：晚開門的地點、下午的預約場次也排得到，不會白等
-        last = max(limits.earliest_depart, limits.latest_home - 30)
-        run(range(limits.earliest_depart, last + 1, COARSE_STEP))
-        for step in REFINE_STEPS:
-            best = best_depart()
-            if best is None:
-                break
-            run(t for t in (best - step, best + step) if limits.earliest_depart <= t <= last)
-    else:
-        run(departs)
+    truncated = False
+    try:
+        if out_of_time(limits):
+            raise _OutOfTime
+        if departs is None:
+            # 出門時間從最早出門一路試到最晚到家前 30 分：晚開門的地點、下午的預約場次也排得到，不會白等
+            last = max(limits.earliest_depart, limits.latest_home - 30)
+            run(range(limits.earliest_depart, last + 1, COARSE_STEP))
+            for step in REFINE_STEPS:
+                best = best_depart()
+                if best is None:
+                    break
+                run(t for t in (best - step, best + step) if limits.earliest_depart <= t <= last)
+        else:
+            run(departs)
+    except _OutOfTime:
+        truncated = True
 
     ranked = sorted(pool, key=lambda item: (-item[0], -item[1]))
     evaluated: list[Plan] = []
@@ -318,7 +346,7 @@ def search(stops: dict[int, Stop], table: TravelTable, routine: Routine, limits:
         if len(evaluated) == KEEP_COMPLETE:
             break
     evaluated.sort(key=lambda p: (p.score, p.home, p.travel, _walk_meters(p)))
-    return SearchResult(evaluated[:RESULTS], rejects, explored)
+    return SearchResult(evaluated[:RESULTS], rejects, explored, truncated)
 
 
 def _walk_meters(plan: Plan) -> int:

@@ -122,10 +122,18 @@ def _get_pool() -> ThreadPoolExecutor:
     return _pool
 
 
-def parallel(calls: list[Callable[[], T]], deadline: Deadline) -> list[T | GoogleError]:
-    """同時送出好幾個呼叫，等到全部回來或時間用完。每個位置是結果，或那個呼叫的 GoogleError。"""
+def parallel(calls: list[Callable[[], T]], deadline: Deadline, *, at_most: int | None = None
+             ) -> list[T | GoogleError]:
+    """同時送出好幾個呼叫，等到全部回來或時間用完。每個位置是結果，或那個呼叫的 GoogleError。
+
+    at_most：這一批同時最多佔用幾條執行緒（共用的 MAX_PARALLEL 條要留給同時進來的其他請求）。"""
     if not calls:
         return []
+    if at_most is not None and len(calls) > at_most:
+        out: list[T | GoogleError] = []
+        for i in range(0, len(calls), at_most):
+            out += parallel(calls[i:i + at_most], deadline)
+        return out
     if len(calls) == 1:
         try:
             return [calls[0]()]

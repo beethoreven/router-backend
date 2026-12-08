@@ -59,7 +59,7 @@ def _periods(hours) -> tuple[tuple, bool]:
 
 def details(place_id: str, *, deadline: Deadline) -> PlaceDetails | None:
     """不在台灣、座標不對時回 None；Google 找不到（404）時丟 GoogleError（http 404）。"""
-    if not PLACE_ID.match(place_id):
+    if not PLACE_ID.fullmatch(place_id):
         return None
     data = call("GET", DETAILS_URL.format(place_id=place_id), field_mask=DETAILS_FIELDS, deadline=deadline,
                 params={"languageCode": LANGUAGE, "regionCode": REGION})
@@ -186,13 +186,21 @@ def spans_on(d: PlaceDetails, day: date, today: date) -> tuple[list[tuple[int, i
 
     currentOpeningHours 只涵蓋今天起 7 天；那天在範圍內就用它（有特殊休館也會反映），否則用每週時段。
     """
-    if d.has_current and today <= day < today + timedelta(days=7) and d.current_periods:
-        if day in covered_dates(d.current_periods) or not covered_dates(d.current_periods):
-            return (_spans_by_date(d.current_periods, day) if covered_dates(d.current_periods)
-                    else _spans_by_weekday(d.current_periods, day.weekday())), "current"
+    in_window = today <= day < today + timedelta(days=7)
+    if d.has_current and in_window and d.current_periods:
+        dates = covered_dates(d.current_periods)
+        if not dates:
+            return _spans_by_weekday(d.current_periods, day.weekday()), "current"
+        # 整天開放的時段只有 open 帶日期（沒有 close）：之後每一天都是整天開放，不能因為「那天沒出現」當成休息
+        always_open = any(p.get("close") is None and _date(p.get("open")) is not None
+                          and _date(p.get("open")) <= day for p in d.current_periods)
+        if day in dates or always_open:
+            return _spans_by_date(d.current_periods, day), "current"
         return [], "current"   # 7 天內、那天沒有任何時段 = 休息
     if d.has_regular and d.regular_periods:
         return _spans_by_weekday(d.regular_periods, day.weekday()), "regular"
-    if d.has_regular or d.has_current:
-        return [], "regular"   # 有營業時間欄位但沒有任何時段：Google 認為不營業
-    return None, ""
+    if d.has_regular:
+        return [], "regular"   # 有每週營業時間欄位但沒有任何時段：Google 認為不營業
+    if d.has_current and in_window:
+        return [], "current"
+    return None, ""            # 只有 7 天內的營業時間、出遊日在 7 天外：不知道
