@@ -157,6 +157,8 @@ def _spans_by_date(periods, day: date) -> list[tuple[int, int]]:
                 return [(0, DAY_MINUTES)]
             continue
         end = _point(p.get("close"))
+        if end is not None and p["close"].get("truncated") and end[1] == DAY_MINUTES - 1:
+            end = (end[0], DAY_MINUTES)      # 被 7 天的範圍截斷在 23:59：那天其實開到午夜
         end_date = _date(p.get("close")) or start_date
         if end is None or end_date < start_date:
             continue
@@ -188,15 +190,12 @@ def spans_on(d: PlaceDetails, day: date, today: date) -> tuple[list[tuple[int, i
     """
     in_window = today <= day < today + timedelta(days=7)
     if d.has_current and in_window and d.current_periods:
-        dates = covered_dates(d.current_periods)
-        if not dates:
+        if not covered_dates(d.current_periods):
             return _spans_by_weekday(d.current_periods, day.weekday()), "current"
-        # 整天開放的時段只有 open 帶日期（沒有 close）：之後每一天都是整天開放，不能因為「那天沒出現」當成休息
-        always_open = any(p.get("close") is None and _date(p.get("open")) is not None
-                          and _date(p.get("open")) <= day for p in d.current_periods)
-        if day in dates or always_open:
-            return _spans_by_date(d.current_periods, day), "current"
-        return [], "current"   # 7 天內、那天沒有任何時段 = 休息
+        # 7 天內：那天被哪個時段蓋到就是那個時段，沒有任何時段 = 休息。
+        # ★ 不能只看「那天有沒有出現在某個時段的開始或結束日期」：24 小時營業的地方，Google 常回
+        #   一個從今天 00:00 到第 7 天 23:59 的時段，中間那幾天不會出現在任何日期裡。
+        return _spans_by_date(d.current_periods, day), "current"
     if d.has_regular and d.regular_periods:
         return _spans_by_weekday(d.regular_periods, day.weekday()), "regular"
     if d.has_regular:

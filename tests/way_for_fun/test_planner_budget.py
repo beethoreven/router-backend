@@ -28,6 +28,29 @@ def test_24h_place_with_dated_current_hours_stays_open_all_week():
     assert gdetails.spans_on(d, today + timedelta(days=10), today) == (None, "")
 
 
+def test_24h_place_as_one_week_long_current_period_is_open_every_day():
+    # 實際的 Google 回應（二二八和平公園）：一個從今天 00:00 到第 7 天 23:59（truncated）的時段
+    today = date(2026, 12, 9)
+    period = {"open": {"day": 3, "hour": 0, "minute": 0, "truncated": True,
+                       "date": {"year": 2026, "month": 12, "day": 9}},
+              "close": {"day": 2, "hour": 23, "minute": 59, "truncated": True,
+                        "date": {"year": 2026, "month": 12, "day": 15}}}
+    d = gdetails.PlaceDetails(place_id="z" * 12, name="", lat=25.0, lng=121.5, has_current=True,
+                              current_periods=(period,))
+    for offset in range(7):
+        assert gdetails.spans_on(d, today + timedelta(days=offset), today) == ([(0, 1440)], "current")
+
+
+def test_day_without_any_current_period_is_closed():
+    today = date(2026, 12, 9)
+    tuesday_only = {"open": {"day": 2, "hour": 9, "date": {"year": 2026, "month": 12, "day": 15}},
+                    "close": {"day": 2, "hour": 17, "date": {"year": 2026, "month": 12, "day": 15}}}
+    d = gdetails.PlaceDetails(place_id="z" * 12, name="", lat=25.0, lng=121.5, has_current=True,
+                              current_periods=(tuesday_only,))
+    assert gdetails.spans_on(d, date(2026, 12, 12), today) == ([], "current")
+    assert gdetails.spans_on(d, date(2026, 12, 15), today) == ([(540, 1020)], "current")
+
+
 def test_place_id_rejects_a_trailing_newline():
     assert not gplaces.PLACE_ID.fullmatch("ChIJabcdefghij\n")
     assert gplaces.PLACE_ID.fullmatch("ChIJabcdefghij")
