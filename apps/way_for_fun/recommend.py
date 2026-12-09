@@ -205,7 +205,7 @@ def gather(snapshot: dict, req: Request, google_found: list[gplaces.GooglePlace]
     found: dict[str, Candidate] = {p.key: _from_place(p, d) for p, d in located}
     unlocated = [p for p in snapshot["places"] if p.lat is None and p.source == "parent_child"]
     for g in google_found:
-        if not categories.family_name(g.name):
+        if not categories.google_family_place(g.name, g.primary_type, g.types):
             continue
         distance = geo.distance_m(req.lat, req.lng, g.lat, g.lng)
         same = _match_located(g, located)

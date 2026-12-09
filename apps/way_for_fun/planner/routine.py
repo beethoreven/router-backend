@@ -198,12 +198,27 @@ def _block_at(bl: list[Block], t: int) -> Block | None:
 MOVING = (DRIVE, TRANSIT, WALK)
 
 
-def _naps(bl: list[Block], routine: Routine, plan: Plan, out: list[dict], pen: dict) -> None:
+def _where_words(covered: list[Block]) -> str:
+    """睡在哪裡：依序列出每個地方（同一種連續的只寫一次），例如「搭車途中 → 在二二八和平公園（推車）」。
+    ★ 不能只寫第一塊：小睡常從車上睡到下車進場館，只寫「搭車途中」會讓人以為整段都在車上。"""
+    words: list[str] = []
+    for b in covered:
+        w = _place_word(b)
+        if w and (not words or words[-1] != w):
+            words.append(w)
+    return " → ".join(words)
+
+
+def _naps(bl: list[Block], routine: Routine, plan: Plan, out: list[dict], pen: dict) -> list[tuple[int, int]]:
+    """排出建議的小睡，回傳每段小睡的時間（給餵奶避開）。"""
+    spans: list[tuple[int, int]] = []
+
     def add_nap(start: int, length: int) -> None:
         end = start + length
         covered = [b for b in bl if b.start < end and b.end > start]
         if not covered:
             return
+        spans.append((start, end))
         # 適合度依每一塊實際睡在哪裡的分鐘加權
         quality = sum(_overlap((b.start, b.end), (start, end)) * _nap_quality(b, routine) for b in covered)
         minutes = sum(_overlap((b.start, b.end), (start, end)) for b in covered)
@@ -217,26 +232,43 @@ def _naps(bl: list[Block], routine: Routine, plan: Plan, out: list[dict], pen: d
             note = "可能會被打斷（上下車、換推車）" if changes else ""
             if car_then_stop:
                 note = "到了要把寶寶移到推車或平坦的地方，不要讓寶寶留在汽座上繼續睡"
-            out.append({"kind": "nap", "start": fmt(start), "end": fmt(end), "where": _place_word(covered[0]),
+            out.append({"kind": "nap", "start": fmt(start), "end": fmt(end), "where": _where_words(covered),
                         "note": note})
 
     if routine.naps is not None:
         for start, end in routine.naps:
             add_nap(start, end - start)
-        return
+        return spans
     rule = nap_rule(routine.months)
     if rule is None:
-        return
+        return spans
     awake_max, length = rule
     t = routine.wake + awake_max
     while t + length <= routine.bedtime - 60:
         add_nap(t, length)
         t += length + awake_max
+    return spans
 
 
-def _feeds(bl: list[Block], routine: Routine, plan: Plan, out: list[dict], pen: dict) -> None:
+def _avoid_naps(start: int, block: Block, naps: list[tuple[int, int]]) -> tuple[int, bool]:
+    """餵奶不要排在小睡中間：移到睡醒之後；在這個地方等不到睡醒，就移到睡著之前。
+    兩邊都放不下才留在原處，回傳 (開始時間, 是否還是跟小睡重疊)。"""
+    for a, b in naps:
+        if _overlap((start, start + FEED_MINUTES), (a, b)) == 0:
+            continue
+        if b + FEED_MINUTES <= block.end:
+            return b, False
+        if a - FEED_MINUTES >= block.start:
+            return a - FEED_MINUTES, False
+        return start, True
+    return start, False
+
+
+def _feeds(bl: list[Block], routine: Routine, plan: Plan, out: list[dict], pen: dict,
+           naps: list[tuple[int, int]] = ()) -> None:
     """餵奶只排在家裡或停留點。到了一個地方、下一次快到了（45 分內）就先餵；
-    同一個地方待很久時，之後每一次都照間隔（不會每次都提早 45 分）。"""
+    同一個地方待很久時，之後每一次都照間隔（不會每次都提早 45 分）。
+    碰到小睡時移到睡醒之後或睡著之前（_avoid_naps）。"""
     if routine.feed_interval is None:
         return
     interval = routine.feed_interval
@@ -247,6 +279,7 @@ def _feeds(bl: list[Block], routine: Routine, plan: Plan, out: list[dict], pen: 
         while True:
             due = last + interval
             start = due if due - FEED_EARLY >= b.start else b.start
+            start, during_nap = _avoid_naps(start, b, list(naps))
             if start + FEED_MINUTES > b.end or start >= routine.bedtime:
                 break
             overdue = max(0, start - due)
@@ -255,8 +288,11 @@ def _feeds(bl: list[Block], routine: Routine, plan: Plan, out: list[dict], pen: 
                 pen["nursing_bonus"] = pen.get("nursing_bonus", 0) - W["nursing_bonus"]
             if plan.depart <= start < plan.home:
                 where = f"在{b.name}" + ("（有哺集乳室）" if b.nursing else "") if b.kind == "stop" else "在家"
+                notes = [f"比預定晚 {overdue} 分"] if overdue >= 15 else []
+                if during_nap:
+                    notes.append("跟小睡重疊：寶寶睡著的話，等醒來再餵")
                 out.append({"kind": "feed", "start": fmt(start), "end": fmt(start + FEED_MINUTES), "where": where,
-                            "note": f"比預定晚 {overdue} 分" if overdue >= 15 else ""})
+                            "note": "；".join(notes)})
             last = start
 
 
@@ -316,8 +352,8 @@ def evaluate(plan: Plan, stops: dict[int, Stop], routine: Routine, *, weekday: b
             heat = _overlap((v.enter, v.leave), HEAT_WINDOW)
             if heat:
                 pen["heat"] = pen.get("heat", 0) + heat * W["heat"]
-    _naps(bl, routine, plan, out, pen)
-    _feeds(bl, routine, plan, out, pen)
+    naps = _naps(bl, routine, plan, out, pen)
+    _feeds(bl, routine, plan, out, pen, naps)
     _lunch(bl, routine, plan, out, pen)
     _car_seat(bl, out, pen)
     out.sort(key=lambda x: (x["start"] == "", x["start"]))

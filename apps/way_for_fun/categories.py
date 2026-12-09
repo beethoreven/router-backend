@@ -165,8 +165,23 @@ GOOGLE_TYPES = {
 NOT_FAMILY_NAMES = re.compile(r"電子遊戲|電子遊藝|遊藝場|彩券|撞球|網咖|KTV|夜店|酒吧|酒店|賓館|汽車旅館|成人|麻將")
 
 
+# 車站本身不是出遊地點。Google 偶爾把車站出口旁的小綠地標成 park、名稱卻是車站
+#（例如「中山捷運站 （南京西路）」），名稱或類型看得出是車站就不推薦。
+# ★ 不擋單純的「車站」兩個字：勝興車站這類古蹟車站是出遊地點。
+STATION_NAMES = re.compile(r"捷運站|轉運站|公車站|客運站|站\s*[（(]|號出口")
+STATION_TYPES = frozenset({"transit_station", "subway_station", "train_station", "bus_station",
+                           "light_rail_station", "bus_stop", "transit_depot"})
+
+
 def family_name(name: str) -> bool:
     return not NOT_FAMILY_NAMES.search(name or "")
+
+
+def google_family_place(name: str, primary_type: str | None, types: list[str] | tuple[str, ...]) -> bool:
+    """Google 搜尋到的地點能不能推薦：不是成人場所、也不是車站。"""
+    if not family_name(name) or STATION_NAMES.search(name or ""):
+        return False
+    return primary_type not in STATION_TYPES and not STATION_TYPES.intersection(types or ())
 
 
 def from_google(name: str, primary_type: str | None, types: list[str] | tuple[str, ...]) -> str:

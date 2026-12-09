@@ -8,6 +8,7 @@ import pytest
 
 from apps.way_for_fun.google_maps import details as gdetails
 from apps.way_for_fun.google_maps.routing import TransitRoute, TransitStep
+from apps.way_for_fun import categories
 from apps.way_for_fun.planner import diagnose, plan as planner, routine as routine_mod, verify
 from apps.way_for_fun.planner.model import DRIVE, HOME, TRANSIT, WALK, Leg, LegTime, Plan, Routine, Segment, Visit
 from apps.way_for_fun.planner.search import Limits, search
@@ -126,10 +127,41 @@ def test_feeds_keep_the_interval_inside_one_long_stop():
             Leg(1, HOME, (Segment(DRIVE, 1, HOME, 10, 1),), 1100, 1111)]
     visits = [Visit(1, 490, 505, 505, 1090, 1100, 585, 0)]
     plan = _plan(legs, visits, 480, 1111)
-    routine_mod.evaluate(plan, {1: stop(1, spans=((480, 1200),))}, Routine(months=5, feed_interval=180),
+    routine_mod.evaluate(plan, {1: stop(1, spans=((480, 1200),))}, Routine(months=5, naps=(), feed_interval=180),
                          weekday=False)
     starts = [int(r["start"][:2]) * 60 + int(r["start"][3:]) for r in plan.routine if r["kind"] == "feed"]
     assert len(starts) >= 3 and all(b - a == 180 for a, b in zip(starts[1:], starts[2:]))
+
+
+def _minutes(hhmm: str) -> int:
+    return int(hhmm[:2]) * 60 + int(hhmm[3:])
+
+
+def test_nap_lists_every_place_and_feed_moves_out_of_the_nap():
+    # 15:00 出門、捷運 16:48–17:05 到公園、待到 18:21：小睡 17:00–18:15 從車上睡到公園
+    legs = [Leg(HOME, 1, (Segment(TRANSIT, HOME, 1, 17, 1),), 1008, 1025),
+            Leg(1, HOME, (Segment(TRANSIT, 1, HOME, 8, 1),), 1101, 1109)]
+    visits = [Visit(1, 1025, 1041, 1041, 1091, 1101, 50, 0)]
+    plan = _plan(legs, visits, 1008, 1109)
+    routine_mod.evaluate(plan, {1: stop(1, spans=((0, 1440),))},
+                         Routine(months=8, naps=((1020, 1095),), feed_interval=210), weekday=False)
+    nap = next(r for r in plan.routine if r["kind"] == "nap")
+    assert nap["where"].startswith("搭車途中 → 在")
+    for feed in (r for r in plan.routine if r["kind"] == "feed"):
+        start = _minutes(feed["start"])
+        overlaps = start < 1095 and start + routine_mod.FEED_MINUTES > 1020
+        assert not overlaps or "等醒來再餵" in feed["note"]
+
+
+def test_feed_goes_after_the_nap_when_the_stop_is_long_enough():
+    legs = [Leg(HOME, 1, (Segment(DRIVE, HOME, 1, 10, 1),), 600, 610),
+            Leg(1, HOME, (Segment(DRIVE, 1, HOME, 10, 1),), 900, 911)]
+    visits = [Visit(1, 610, 625, 625, 890, 900, 265, 0)]
+    plan = _plan(legs, visits, 600, 911)
+    routine_mod.evaluate(plan, {1: stop(1, spans=((0, 1440),))},
+                         Routine(months=8, naps=((660, 750),), feed_interval=240), weekday=False)
+    feeds = [_minutes(r["start"]) for r in plan.routine if r["kind"] == "feed"]
+    assert feeds and all(not (f < 750 and f + routine_mod.FEED_MINUTES > 660) for f in feeds)
 
 
 def test_lunch_at_home_is_not_a_missed_lunch():
@@ -183,3 +215,26 @@ def test_change_date_uses_google_weekly_hours(google):  # noqa: F811
     result = planner.plan(snapshot(), request([f"g:{pid}", "od:1"], day=sunday), now=NOW)
     change = next(s for s in result["suggestions"] if s["action"] == "change_date")
     assert change["result"]["date"] == "2026-12-14"
+
+
+@pytest.mark.parametrize("name, short, expected", [
+    ("淡水信義線", "Tamsui-Xinyi Line", "淡水信義線"),   # 捷運：nameShort 是英文
+    ("307 撫遠街-板橋", "307", "307"),                   # 公車：路線號碼比較好認
+    ("", "Tamsui-Xinyi Line", "Tamsui-Xinyi Line"),
+    ("Some Line", "SL", "SL"),
+    ("環狀線", "", "環狀線"),
+])
+def test_transit_line_label_prefers_chinese_metro_names(name, short, expected):
+    assert verify.line_label(name, short) == expected
+
+
+@pytest.mark.parametrize("name, primary, types, ok", [
+    ("中山捷運站 （南京西路）", "park", ("park",), False),    # Google 標成 park 的車站出口
+    ("中山", "subway_station", ("subway_station", "transit_station"), False),
+    ("板橋轉運站", "", ("point_of_interest",), False),
+    ("勝興車站", "tourist_attraction", ("tourist_attraction",), True),   # 古蹟車站照樣推薦
+    ("二二八和平公園", "park", ("park",), True),
+    ("某某網咖", "", (), False),
+])
+def test_google_stations_are_not_recommended(name, primary, types, ok):
+    assert categories.google_family_place(name, primary, types) is ok

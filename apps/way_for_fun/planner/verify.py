@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
@@ -191,6 +192,17 @@ def metro_extra(route: routing.TransitRoute) -> int:
     return (boardings + 1) * METRO_ELEVATOR_MINUTES if boardings else 0
 
 
+_CJK = re.compile(r"[\u3400-\u9fff]")
+
+
+def line_label(name: str, short: str) -> str:
+    """路線要顯示的名字。公車的 nameShort 是路線號碼（307），比較好認；但台灣捷運的 nameShort
+    是英文（Tamsui-Xinyi Line），name 才是中文（淡水信義線）。nameShort 沒有數字、name 有中文時用 name。"""
+    if short and (any(ch.isdigit() for ch in short) or not _CJK.search(name or "")):
+        return short
+    return name or short
+
+
 def transit_details(route: routing.TransitRoute | None) -> dict | None:
     """大眾運輸那一段的每一班車（路線、上下車站、班距）、轉乘次數、步行距離。"""
     if route is None:
@@ -201,7 +213,7 @@ def transit_details(route: routing.TransitRoute | None) -> dict | None:
             rides.append({
                 "kind": modes_mod.step_mode(s.vehicle_type, s.agencies, s.line_name) or "other",
                 "vehicle": modes_mod.vehicle_label(s.vehicle_type),
-                "line": s.line_short_name or s.line_name,
+                "line": line_label(s.line_name, s.line_short_name),
                 "headsign": s.headsign,
                 "from_stop": s.departure_stop,
                 "to_stop": s.arrival_stop,
