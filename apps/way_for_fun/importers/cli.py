@@ -3,6 +3,7 @@
     .venv/bin/python -m apps.way_for_fun.importers.cli all            # 全部來源
     .venv/bin/python -m apps.way_for_fun.importers.cli tourism        # 觀光署景點（沒更新就跳過）
     .venv/bin/python -m apps.way_for_fun.importers.cli tourism --force  # 不管 Last-Modified，重新匯入
+    .venv/bin/python -m apps.way_for_fun.importers.cli tourism --allow-shrink  # 確認來源真的少了一半以上才用
     .venv/bin/python -m apps.way_for_fun.importers.cli museum         # 文化部博物館
     .venv/bin/python -m apps.way_for_fun.importers.cli parent-child   # 四個縣市的親子館
     .venv/bin/python -m apps.way_for_fun.importers.cli holidays       # 今年與明年的辦公日曆表
@@ -26,7 +27,7 @@ from router.root import MOUNTS
 from router.settings import load_all
 
 from .. import config
-from . import classify, holidays, museum, parent_child, tourism
+from . import classify, common, holidays, museum, parent_child, tourism
 
 IMPORTERS = {
     "tourism": tourism.run,
@@ -64,6 +65,8 @@ def main(argv: list[str] | None = None) -> int:
     for name in [*IMPORTERS, "all"]:
         sub = commands.add_parser(name, help="全部來源" if name == "all" else f"匯入 {name}")
         sub.add_argument("--force", action="store_true", help="不管來源有沒有更新，都重新匯入")
+        sub.add_argument("--allow-shrink", action="store_true",
+                         help="來源真的少了一半以上的地點時才用：照樣寫入並停用消失的地點")
     sub = commands.add_parser("classify", help="用 Claude 分類觀光署與文化部的地點（會花錢）")
     sub.add_argument("--limit", type=int, default=None, help="試跑：最多送幾筆")
     sub.add_argument("--dry-run", action="store_true", help="只算要送幾筆、粗估費用，不呼叫 API")
@@ -82,6 +85,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"✗ classify: 失敗（{type(exc).__name__}: {str(exc)[:300]}）")
             return 1
 
+    common.allow_shrink = args.allow_shrink
     names = list(IMPORTERS) if args.command == "all" else [args.command]
     failed = False
     for name in names:
