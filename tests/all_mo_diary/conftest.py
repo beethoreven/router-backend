@@ -21,6 +21,7 @@ DIARY_ENV = {
     "ALL_MO_DIARY__START_CACHE_LOADER": "0",
     "ALL_MO_DIARY__FONTS_REPO": "owner/fonts",
     "ALL_MO_DIARY__GITHUB_TOKEN": "gh-test-token",
+    "ALL_MO_DIARY__APP_REPO": "owner/app",
 }
 
 
@@ -42,7 +43,7 @@ def diary_env():
 @pytest.fixture
 def db_clean(empty_database):
     """An empty test database (schema recreated on first connection) and fresh in-memory state."""
-    from apps.all_mo_diary import admin_routes, auth, cache, db, routes
+    from apps.all_mo_diary import admin_routes, auth, cache, db, latest_release, routes
 
     db.database.reset_for_tests()
     cache.public.reset_for_tests()
@@ -50,6 +51,7 @@ def db_clean(empty_database):
     routes.check_quota.clear()
     routes.feedback_attempts.clear()
     routes.convert_quota.clear()
+    latest_release.reset()
     admin_routes.login_attempts.clear()
     yield
 

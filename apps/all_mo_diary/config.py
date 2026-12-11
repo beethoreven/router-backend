@@ -23,6 +23,9 @@ class DiaryConfig:
     # write to that repository only.
     fonts_repo: str = ""
     github_token: str = field(default="", repr=False)
+    # The app's own releases ("owner/repo"): the newest one is offered in the daily check. Empty: off.
+    app_repo: str = ""
+    latest_release_ttl_seconds: int = 3600
     db_timeout_seconds: int = 20
     cache_retry_seconds: int = 30
     daily_check_limit: int = 10
@@ -46,6 +49,8 @@ class DiaryConfig:
             first_admin_email=s.text("FIRST_ADMIN_EMAIL").lower(),
             fonts_repo=s.text("FONTS_REPO"),
             github_token=s.text("GITHUB_TOKEN"),
+            app_repo=s.text("APP_REPO"),
+            latest_release_ttl_seconds=s.int("LATEST_RELEASE_TTL_SECONDS", 3600),
             db_timeout_seconds=s.int("DB_TIMEOUT_SECONDS", 20),
             cache_retry_seconds=s.int("CACHE_RETRY_SECONDS", 30),
             daily_check_limit=s.int("DAILY_CHECK_LIMIT", 10),
