@@ -188,7 +188,7 @@ class Verifier:
 def metro_extra(route: routing.TransitRoute) -> int:
     """捷運推車搭電梯：每次進站（含轉乘）3 分，最後出站 3 分。"""
     boardings = sum(1 for s in route.steps if s.travel_mode == "TRANSIT"
-                    and modes_mod.step_mode(s.vehicle_type, s.agencies, s.line_name) == "metro")
+                    and modes_mod.step_mode(s.vehicle_type, s.agencies, s.line_name, s.line_short_name) == "metro")
     return (boardings + 1) * METRO_ELEVATOR_MINUTES if boardings else 0
 
 
@@ -211,8 +211,8 @@ def transit_details(route: routing.TransitRoute | None) -> dict | None:
     for s in route.steps:
         if s.travel_mode == "TRANSIT":
             rides.append({
-                "kind": modes_mod.step_mode(s.vehicle_type, s.agencies, s.line_name) or "other",
-                "vehicle": modes_mod.vehicle_label(s.vehicle_type),
+                "kind": modes_mod.step_mode(s.vehicle_type, s.agencies, s.line_name, s.line_short_name) or "other",
+                "vehicle": modes_mod.vehicle_label(s.vehicle_type, s.line_short_name),
                 "line": line_label(s.line_name, s.line_short_name),
                 "headsign": s.headsign,
                 "from_stop": s.departure_stop,

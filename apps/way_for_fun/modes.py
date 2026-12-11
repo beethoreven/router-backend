@@ -9,12 +9,19 @@
 - 捷運包含輕軌、桃園機場捷運、貓空纜車；公車只算市區公車（公路客運、國道客運不算）。
 - 絕不自動換交通方式：找不到只用勾選方式的路線，就是「到不了」。
 
-★ 台灣各系統在 Google 被歸成哪種車種查不到文件：這張表要用真的路線實測校準，結果寫成測試。
-  Google 也可能把客運標成 BUS，這種情況目前分不出來（已知限制）。
+★ 台灣各系統在 Google 被歸成哪種車種查不到文件，這張表是 2026-12-11 用公開地標實測校準的（寫成測試）：
+  - 台北、新北、桃園機場、台中、高雄的捷運都是 SUBWAY（機場捷運也是，不是火車類）；淡海輕軌、高雄輕軌是 TRAM。
+  - 台鐵是 LONG_DISTANCE_TRAIN、高鐵是 HIGH_SPEED_TRAIN，都淘汰。
+  - 公路客運、國道客運也標成 BUS（例如 1819 臺北-桃園機場、2011 台北-新竹、9117A 高雄-枋寮），沒有 INTERCITY_BUS。
+    台灣的公路／國道客運路線編號是四位數，所以路線編號開頭是四位數字的 BUS 當成客運淘汰。
+    例外是 8 開頭：高雄的市區公車有 8xxx（例如 8010 旗山北站-鳳山），照市區公車算；
+    同樣 8 開頭的南部公路客運因此分不出來（已知限制）。
+  - 貓空纜車在 Google 查不到搭乘路線，規則先留著。
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -76,11 +83,20 @@ def _is_taipei_metro(agencies: Iterable[str]) -> bool:
                for a in _lower_all(agencies))
 
 
-def step_mode(vehicle_type: str, agencies: Iterable[str] = (), line_name: str = "") -> str | None:
+_INTERCITY_NUMBER = re.compile(r"[0-79]\d{3}(?!\d)")
+
+
+def is_intercity_bus(vehicle_type: str, short_name: str = "") -> bool:
+    """Google 標成 BUS 的公路客運、國道客運：路線編號開頭是四位數字（8 開頭的除外，見檔頭）。"""
+    return vehicle_type in BUS_VEHICLES and bool(_INTERCITY_NUMBER.match((short_name or "").strip()))
+
+
+def step_mode(vehicle_type: str, agencies: Iterable[str] = (), line_name: str = "",
+              short_name: str = "") -> str | None:
     """一個大眾運輸步驟算哪一種交通方式：bus、metro，或 None（不是使用者能勾的任何一種）。"""
     agencies = list(agencies)
     if vehicle_type in BUS_VEHICLES:
-        return "bus"
+        return None if is_intercity_bus(vehicle_type, short_name) else "bus"
     if vehicle_type in METRO_VEHICLES:
         return "metro"
     if vehicle_type in GONDOLA_VEHICLES:
@@ -91,7 +107,9 @@ def step_mode(vehicle_type: str, agencies: Iterable[str] = (), line_name: str = 
     return None
 
 
-def vehicle_label(vehicle_type: str) -> str:
+def vehicle_label(vehicle_type: str, short_name: str = "") -> str:
+    if is_intercity_bus(vehicle_type, short_name):
+        return "客運"
     return _VEHICLE_LABELS.get(vehicle_type, "其他交通工具")
 
 
@@ -111,8 +129,8 @@ def check_route(route, modes: Iterable[str]) -> RouteCheck:
             return RouteCheck(True, walk_only=True)
         return RouteCheck(False, "Google 給的路線整段都要走路，超過 1 公里", walk_only=True)
     for step in transit_steps:
-        kind = step_mode(step.vehicle_type, step.agencies, step.line_name)
+        kind = step_mode(step.vehicle_type, step.agencies, step.line_name, step.line_short_name)
         if kind is None or kind not in modes:
-            label = LABELS[kind] if kind else vehicle_label(step.vehicle_type)
+            label = LABELS[kind] if kind else vehicle_label(step.vehicle_type, step.line_short_name)
             return RouteCheck(False, f"找到的路線要搭{label}")
     return RouteCheck(True)
