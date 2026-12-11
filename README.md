@@ -176,7 +176,7 @@ uv pip compile requirements-dev.in --generate-hashes --python-version 3.15 --no-
 
 | App | 用到的變數 |
 |---|---|
-| all-mo-diary | `DATABASE_URL`、`GOOGLE_CLIENT_ID`、`SESSION_SECRET`、`ALLOWED_ORIGINS`、`FIRST_ADMIN_EMAIL`、`GITHUB_TOKEN`、`FONTS_REPO`，以及幾個選填的上限與逾時 |
+| all-mo-diary | `DATABASE_URL`、`GOOGLE_CLIENT_ID`、`SESSION_SECRET`、`ALLOWED_ORIGINS`、`FIRST_ADMIN_EMAIL`、`GITHUB_TOKEN`、`FONTS_REPO`、`APP_REPO`，以及幾個選填的上限與逾時 |
 | mama-fufood | `DATABASE_URL`、`GOOGLE_CLIENT_ID`、`SESSION_SECRET`、`ALLOWED_ORIGINS`、`FIRST_ADMIN_EMAIL`，以及幾個選填的上限與逾時 |
 | mama-stocker | `DATABASE_URL`、`LINE_CHANNEL_SECRET`、`LINE_CHANNEL_ACCESS_TOKEN`、選填的 `DRY_RUN_KEY` 與逾時 |
 | fireless-war | `GOOGLE_CLIENT_ID`、`PERMITTED_USERS`、`SERVICE_ACCOUNT_JSON`、`DRIVE_FOLDER_ID`、`APPS_SCRIPT_URL`、`APPS_SCRIPT_SECRET`、`ALLOWED_ORIGINS` |
@@ -364,7 +364,7 @@ Every variable needs the app's prefix (`ALL_MO_DIARY__`, `MAMA_FUFOOD__`, `MAMA_
 
 | App | Variables it uses |
 |---|---|
-| all-mo-diary | `DATABASE_URL`, `GOOGLE_CLIENT_ID`, `SESSION_SECRET`, `ALLOWED_ORIGINS`, `FIRST_ADMIN_EMAIL`, `GITHUB_TOKEN`, `FONTS_REPO`, plus some optional limits and timeouts |
+| all-mo-diary | `DATABASE_URL`, `GOOGLE_CLIENT_ID`, `SESSION_SECRET`, `ALLOWED_ORIGINS`, `FIRST_ADMIN_EMAIL`, `GITHUB_TOKEN`, `FONTS_REPO`, `APP_REPO`, plus some optional limits and timeouts |
 | mama-fufood | `DATABASE_URL`, `GOOGLE_CLIENT_ID`, `SESSION_SECRET`, `ALLOWED_ORIGINS`, `FIRST_ADMIN_EMAIL`, plus some optional limits and timeouts |
 | mama-stocker | `DATABASE_URL`, `LINE_CHANNEL_SECRET`, `LINE_CHANNEL_ACCESS_TOKEN`, optional `DRY_RUN_KEY` and timeouts |
 | fireless-war | `GOOGLE_CLIENT_ID`, `PERMITTED_USERS`, `SERVICE_ACCOUNT_JSON`, `DRIVE_FOLDER_ID`, `APPS_SCRIPT_URL`, `APPS_SCRIPT_SECRET`, `ALLOWED_ORIGINS` |

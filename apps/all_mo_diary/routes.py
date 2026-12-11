@@ -24,7 +24,7 @@ from shared import google_auth, payload, timeutil
 from shared.quota import DailyCounter
 from shared.textutil import graphemes
 
-from . import cache, config, db, export_formats
+from . import cache, config, db, export_formats, latest_release
 from . import feedback as feedback_db
 from . import textutil
 from .auth import app_pass, rejections
@@ -137,6 +137,8 @@ def check():
         "force_update": force,
         "force_reason": cfg_row["force_reason"] if force else "",
         "update_url": cfg_row["update_url"],
+        # The newest release with an APK, or None when not known (not set up, GitHub unreachable).
+        "latest_version": latest_release.current(),
         "announcement": cfg_row["announcement"],
         "checks_left": max(config.get().daily_check_limit - check_quota.used(claims["sub"]), 0),
         "server_time": timeutil.now().isoformat(),
