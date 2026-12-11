@@ -137,7 +137,7 @@ def test_non_ascii_digit_keys_are_rejected_without_spending_quota(client, google
     assert routes.plan_quota.used(routes.SITE) == 0
 
 
-def test_unexpected_errors_give_the_quota_back(client, google, loaded, monkeypatch):  # noqa: F811
+def test_unexpected_errors_before_any_google_call_give_the_quota_back(client, google, loaded, monkeypatch):  # noqa: F811
     from apps.way_for_fun import routes
 
     def boom(*a, **k):
@@ -150,6 +150,22 @@ def test_unexpected_errors_give_the_quota_back(client, google, loaded, monkeypat
     except RuntimeError:
         pass
     assert routes.plan_quota.used(routes.SITE) == 0
+
+
+def test_unexpected_errors_after_google_billed_keep_the_quota(client, google, loaded, monkeypatch):  # noqa: F811
+    from apps.way_for_fun import routes
+
+    def boom(snap, req, *, deadline, **k):
+        deadline.count_billed()
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(routes.planner, "plan", boom)
+    try:
+        resp = client.post("/api/plan", json=body())
+        assert resp.status_code == 500
+    except RuntimeError:
+        pass
+    assert routes.plan_quota.used(routes.SITE) == 1
 
 
 def test_dates_stop_one_day_before_googles_transit_limit():

@@ -37,8 +37,6 @@ SOURCES: dict[str, dict] = {
     },
 }
 
-PLACE_SOURCES = ("tourism", "museum", "parent_child")
-
 # 親子館是四個縣市各自的資料集（facts["dataset"]），卡片上標示那一筆實際的提供機關。
 PARENT_CHILD_PROVIDERS = {
     "taoyuan": "桃園市政府婦幼發展局",

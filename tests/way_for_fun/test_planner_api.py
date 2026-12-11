@@ -203,7 +203,7 @@ def test_plan_rejects_bad_input(client, google, loaded, override):
     assert routes.plan_quota.used(routes.SITE) == 0
 
 
-def test_plan_endpoint_counts_the_quota_and_gives_it_back_on_google_errors(client, google, loaded):
+def test_plan_endpoint_keeps_the_quota_once_google_has_billed(client, google, loaded):
     from apps.way_for_fun import routes
     resp = client.post("/api/plan", json=body())
     assert resp.status_code == 200 and resp.get_json()["status"] == "ok"
@@ -211,7 +211,8 @@ def test_plan_endpoint_counts_the_quota_and_gives_it_back_on_google_errors(clien
     google.failures = {"computeRouteMatrix": (500, None)}
     failed = client.post("/api/plan", json=body())
     assert failed.status_code == 503 and failed.get_json()["code"] == "google_unavailable"
-    assert routes.plan_quota.used(routes.SITE) == 1
+    # 營業時間已經查過（Google 計費了）才失敗，這次照樣算
+    assert routes.plan_quota.used(routes.SITE) == 2
 
 
 def test_plan_answers_data_unavailable_before_spending_quota(client, google):

@@ -45,11 +45,22 @@ class GoogleError(Exception):
 
 
 class Deadline:
+    """一個請求的所有 Google 呼叫共用的時限，也記下這個請求已經有幾個呼叫被 Google 計費。
+
+    billed：Google 回了 200 的呼叫數（失敗的呼叫不計費）。routes.py 用它決定出錯時要不要把每日額度
+    還回去：已經花了 Google 的錢就不還，不然出錯的請求可以無限次花錢。"""
+
     def __init__(self, seconds: float):
         self._end = time.monotonic() + seconds
+        self._lock = threading.Lock()
+        self.billed = 0
 
     def remaining(self) -> float:
         return self._end - time.monotonic()
+
+    def count_billed(self) -> None:
+        with self._lock:
+            self.billed += 1
 
 
 _local = threading.local()
@@ -103,6 +114,7 @@ def call(method: str, url: str, *, field_mask: str, deadline: Deadline, body: di
             google_status = str(data["error"].get("status", ""))[:40]
         log.warning("[way-for-fun] Google %s answered %s %s", _api_name(url), status, google_status)
         raise GoogleError("http", status, google_status)
+    deadline.count_billed()
     if data is None:
         raise GoogleError("bad_response")
     return data

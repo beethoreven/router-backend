@@ -188,16 +188,6 @@ def _place_word(block: Block) -> str:
         block.kind, f"在{block.name}（推車）" if block.kind == "stop" else "")
 
 
-def _block_at(bl: list[Block], t: int) -> Block | None:
-    for b in bl:
-        if b.start <= t < b.end:
-            return b
-    return None
-
-
-MOVING = (DRIVE, TRANSIT, WALK)
-
-
 def _where_words(covered: list[Block]) -> str:
     """睡在哪裡：依序列出每個地方（同一種連續的只寫一次），例如「搭車途中 → 在二二八和平公園（推車）」。
     ★ 不能只寫第一塊：小睡常從車上睡到下車進場館，只寫「搭車途中」會讓人以為整段都在車上。"""

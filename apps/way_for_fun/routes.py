@@ -10,9 +10,15 @@
 錯誤一律回 {"error": 給人看的訊息, "code": 代碼}：bad_request、not_configured、quota_exceeded、
 rate_limited、google_unavailable、data_unavailable。
 
-防濫用（沒有登入）：每支會花 Google 額度的端點都有全站共用的每日上限（DailyCounter，台北時間午夜歸零）
-和每分鐘上限（Flask-Limiter，app.py）。輸入不對的請求不扣每日額度；Google 出錯時把額度還回去。
-★ 後端不保存任何使用者輸入，log 也不記座標和地址。
+防濫用（沒有登入；細節見 ip_limit.py）：每支會花 Google 額度的端點依序檢查
+  1. 每個 IP 的每分鐘上限（不管輸入對不對都算）。一直超過的封鎖 10 分鐘。
+  2. 輸入檢查。不對的回 400，不扣下面任何一種次數。
+  3. 全站共用的每分鐘上限（保護 router 共用的 16 條執行緒）。
+  4. 每個 IP 每天的份額：一個人最多用掉全站每日上限的一部分，不能讓其他人整天都用不了。
+  5. 全站共用的每日上限（DailyCounter，台北時間午夜歸零）。
+出錯時，只有這次請求還沒讓 Google 計費（Deadline.billed == 0）才把每日的次數還回去；已經花了錢的不還，
+不然一個會出錯的請求可以無限次花 Google 的錢。
+★ 後端不保存任何使用者輸入，log 也不記座標、地址和 IP（IP 只當記憶體裡計數的鍵）。
 """
 
 from __future__ import annotations
@@ -20,27 +26,35 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from flask import Flask, jsonify, request
-from flask_limiter import Limiter
 
 from shared.payload import PayloadError
 from shared.quota import DailyCounter
 
-from . import age, age_rules, cache, categories, config, db, inputs, modes, recommend, sources
+from . import age, age_rules, cache, categories, config, db, inputs, ip_limit, modes, recommend, sources
 from .planner import plan as planner, routine as routine_mod, stops as stops_mod
 from .google_maps import places as gplaces
 from .google_maps.client import Deadline, GoogleError
 
-SITE = "global"   # 每日上限是全站共用一個計數（不記 IP）
+SITE = "global"   # 全站共用的計數用這個鍵
 
 recommend_quota = DailyCounter(lambda: config.get().recommend_daily_limit)
 plan_quota = DailyCounter(lambda: config.get().plan_daily_limit)
 autocomplete_quota = DailyCounter(lambda: config.get().autocomplete_daily_limit)
 resolve_quota = DailyCounter(lambda: config.get().resolve_daily_limit)
+QUOTAS = {"recommend": recommend_quota, "plan": plan_quota, "autocomplete": autocomplete_quota,
+          "resolve": resolve_quota}
 
-RECOMMEND_PER_MINUTE = "6 per minute"
-PLAN_PER_MINUTE = "6 per minute"
-AUTOCOMPLETE_PER_MINUTE = "60 per minute"
-RESOLVE_PER_MINUTE = "20 per minute"
+# 全站共用的每分鐘上限（輸入檢查通過才算）。
+SITE_PER_MINUTE = {"recommend": 6, "plan": 6, "autocomplete": 60, "resolve": 20}
+# 每個 IP 的每分鐘上限（每個請求都算），10 分鐘內超過 3 次就封鎖 10 分鐘。
+# 正常使用：推薦、排行程一分鐘按幾次；輸入地址時前端每停頓一下送一次建議（約一秒一次）。
+IP_PER_MINUTE = {"recommend": 4, "plan": 6, "autocomplete": 40, "resolve": 10}
+# 每個 IP 每天最多用掉全站每日上限的幾分之幾。全站的上限預設 40、40、300、100（config.py），
+# 一個 IP 最多用一半：一個人沒辦法把整天的額度用完；正常一家人一天也用不到這麼多。
+IP_DAILY_SHARE = 0.5
+
+site_limiter = ip_limit.Limiter()
+ip_limiter = ip_limit.Limiter()
 
 
 def _error(message: str, code: str, status: int):
@@ -55,7 +69,51 @@ def _google_unavailable():
     return _error("Google 地圖暫時連不上，請稍後再試", "google_unavailable", 503)
 
 
-def register(app: Flask, limiter: Limiter) -> None:
+def _rate_limited(retry_after: int):
+    resp = jsonify({"error": "請求太頻繁了，請稍後再試", "code": "rate_limited"})
+    resp.headers["Retry-After"] = str(retry_after)
+    return resp, 429
+
+
+def _ip_key() -> str:
+    return ip_limit.limit_key(ip_limit.client_ip(request))
+
+
+def _check_ip(kind: str):
+    """第 1 步：每個 IP 的每分鐘上限。通過回 None。"""
+    retry = ip_limit.check(ip_limiter, _ip_key(), kind, IP_PER_MINUTE[kind])
+    return None if retry is None else _rate_limited(retry)
+
+
+def _check_site(kind: str):
+    """第 3 步：全站共用的每分鐘上限。通過回 None。"""
+    retry = ip_limit.check(site_limiter, SITE, kind, SITE_PER_MINUTE[kind], block=False)
+    return None if retry is None else _rate_limited(retry)
+
+
+def _ip_daily_limit(kind: str) -> int:
+    return max(1, int(getattr(config.get(), f"{kind}_daily_limit") * IP_DAILY_SHARE))
+
+
+def _take_daily(kind: str):
+    """第 4、5 步：扣每個 IP 的份額和全站的每日次數。通過回 None。"""
+    key = _ip_key()
+    if not ip_limit.take_daily(ip_limiter, key, kind, _ip_daily_limit(kind)):
+        return _error("你今天的使用次數已經用完，明天再試", "quota_exceeded", 429)
+    if not QUOTAS[kind].try_take(SITE):
+        ip_limit.give_back_daily(ip_limiter, key, kind)
+        return _quota_exceeded()
+    return None
+
+
+def _give_back(kind: str, deadline: Deadline) -> None:
+    """出錯時：Google 還沒計費才把每日的次數還回去。"""
+    if deadline.billed == 0:
+        QUOTAS[kind].give_back(SITE)
+        ip_limit.give_back_daily(ip_limiter, _ip_key(), kind)
+
+
+def register(app: Flask) -> None:
     @app.get("/ready")
     def ready():
         """部署後確認用。★ 不碰資料庫：這支誰都能打，不能變成讓 Neon 一直醒著的方法。"""
@@ -88,26 +146,34 @@ def register(app: Flask, limiter: Limiter) -> None:
         })
 
     @app.post("/api/recommend")
-    @limiter.limit(RECOMMEND_PER_MINUTE)
     def recommend_places():
+        if limited := _check_ip("recommend"):
+            return limited
         data = inputs.body(request)
         lat, lng = inputs.point(data)
         req = recommend.Request(months=inputs.months(data), lat=lat, lng=lng, modes=inputs.travel_modes(data),
                                 day=inputs.trip_day(data))
+        if limited := _check_site("recommend"):
+            return limited
         snap = cache.public.ensure_loaded()
         if snap is None:
             return _error("地點資料還在載入，請過一分鐘再試", "data_unavailable", 503)
-        if not recommend_quota.try_take(SITE):
-            return _quota_exceeded()
+        if refused := _take_daily("recommend"):
+            return refused
+        deadline = Deadline(config.get().request_deadline_seconds)
         try:
-            return jsonify(recommend.recommend(snap, req))
+            return jsonify(recommend.recommend(snap, req, deadline=deadline))
         except GoogleError:
-            recommend_quota.give_back(SITE)
+            _give_back("recommend", deadline)
             return _google_unavailable()
+        except Exception:
+            _give_back("recommend", deadline)
+            raise
 
     @app.post("/api/plan")
-    @limiter.limit(PLAN_PER_MINUTE)
     def plan_day():
+        if limited := _check_ip("plan"):
+            return limited
         data = inputs.body(request, max_bytes=8192)
         lat, lng = inputs.point(data)
         months = inputs.months(data)
@@ -116,48 +182,58 @@ def register(app: Flask, limiter: Limiter) -> None:
             months=months, lat=lat, lng=lng, modes=inputs.travel_modes(data), day=inputs.trip_day(data),
             stops=stop_requests, routine=routine_mod.parse(data.get("routine"), months),
             pin=planner.parse_pin(data.get("pin"), [r.key for r in stop_requests]))
+        if limited := _check_site("plan"):
+            return limited
         snap = cache.public.ensure_loaded()
         if snap is None:
             return _error("地點資料還在載入，請過一分鐘再試", "data_unavailable", 503)
-        if not plan_quota.try_take(SITE):
-            return _quota_exceeded()
+        if refused := _take_daily("plan"):
+            return refused
+        deadline = Deadline(config.get().request_deadline_seconds)
         try:
-            return jsonify(planner.plan(snap, req))
+            return jsonify(planner.plan(snap, req, deadline=deadline))
         except GoogleError:
-            plan_quota.give_back(SITE)
+            _give_back("plan", deadline)
             return _google_unavailable()
         except Exception:
-            # 輸入錯誤或程式錯誤都不算用掉今天的次數（不然壞掉的請求會把全站的次數吃光）
-            plan_quota.give_back(SITE)
+            _give_back("plan", deadline)
             raise
 
     @app.post("/api/geo/autocomplete")
-    @limiter.limit(AUTOCOMPLETE_PER_MINUTE)
     def autocomplete():
+        if limited := _check_ip("autocomplete"):
+            return limited
         data = inputs.body(request, max_bytes=1024)
         text = inputs.search_text(data)
         token = inputs.session_token(data, required=True)
-        if not autocomplete_quota.try_take(SITE):
-            return _quota_exceeded()
+        if limited := _check_site("autocomplete"):
+            return limited
+        if refused := _take_daily("autocomplete"):
+            return refused
+        deadline = Deadline(config.get().google_timeout_seconds)
         try:
-            suggestions = gplaces.autocomplete(text, token, deadline=Deadline(config.get().google_timeout_seconds))
+            suggestions = gplaces.autocomplete(text, token, deadline=deadline)
         except GoogleError:
-            autocomplete_quota.give_back(SITE)
+            _give_back("autocomplete", deadline)
             return _google_unavailable()
         return jsonify({"suggestions": suggestions, "attribution": sources.GOOGLE})
 
     @app.post("/api/geo/resolve")
-    @limiter.limit(RESOLVE_PER_MINUTE)
     def resolve():
+        if limited := _check_ip("resolve"):
+            return limited
         data = inputs.body(request, max_bytes=1024)
         place_id = inputs.place_id(data)
         token = inputs.session_token(data, required=False)
-        if not resolve_quota.try_take(SITE):
-            return _quota_exceeded()
+        if limited := _check_site("resolve"):
+            return limited
+        if refused := _take_daily("resolve"):
+            return refused
+        deadline = Deadline(config.get().google_timeout_seconds)
         try:
-            found = gplaces.resolve(place_id, token, deadline=Deadline(config.get().google_timeout_seconds))
+            found = gplaces.resolve(place_id, token, deadline=deadline)
         except GoogleError as exc:
-            resolve_quota.give_back(SITE)
+            _give_back("resolve", deadline)
             if exc.kind == "http" and exc.status in (400, 404):
                 raise PayloadError("找不到這個地點") from None
             return _google_unavailable()
@@ -167,5 +243,7 @@ def register(app: Flask, limiter: Limiter) -> None:
 
 
 def reset_for_tests() -> None:
-    for quota in (recommend_quota, plan_quota, autocomplete_quota, resolve_quota):
+    for quota in QUOTAS.values():
         quota.clear()
+    site_limiter.reset()
+    ip_limiter.reset()

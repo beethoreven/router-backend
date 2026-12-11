@@ -2,7 +2,7 @@
 
     WAY_FOR_FUN__DATABASE_URL          Neon 的連線字串（-pooler 那一個）：地點資料、假日、匯入紀錄
     WAY_FOR_FUN__GOOGLE_MAPS_API_KEY   伺服器用的 Google 金鑰，只開 Places API (New) 和 Routes API
-    WAY_FOR_FUN__ALLOWED_ORIGINS       網站的來源，例如 https://way-for-fun.example.workers.dev
+    WAY_FOR_FUN__ALLOWED_ORIGINS       網站的來源，例如 https://way-for-fun.github.io
 
 其他設定都有預設值（見下面的欄位）。前三個缺任何一個時，app 照樣載入，但每個請求都回
 503 not_configured（app.py），/way-for-fun/ready 會列出缺哪些。

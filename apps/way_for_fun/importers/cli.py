@@ -10,7 +10,9 @@
     .venv/bin/python -m apps.way_for_fun.importers.cli classify --limit 50  # LLM 分類：試跑（會花錢，見 classify.py）
 
 設定讀 router-backend/.env（經由 router.settings，跟服務本身一樣）：WAY_FOR_FUN__DATABASE_URL 指向
-要更新的資料庫。要更新正式資料，就暫時把它換成 Neon 的連線字串，跑完再換回來。
+要更新的資料庫。要更新正式資料時不要改 .env（改了之後同時開著的本機後端、測試都會連到正式資料庫），
+只在執行匯入的那個終端機 export WAY_FOR_FUN__DATABASE_URL=<Neon 的連線字串>：load_dotenv 不會覆蓋已經
+存在的環境變數。
 正式環境不用重啟：後端每天第一個請求會在背景重新載入地點快取。
 """
 

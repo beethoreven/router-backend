@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 
 LIMIT_MINUTES = 240            # 整天交通合計的上限（H2）
 DRIVE, TRANSIT, WALK = "drive", "transit", "walk"
-LEG_MODES = (DRIVE, TRANSIT, WALK)
 
 # 緩衝（不算進 240 分，SPEC 4.3）
 ARRIVE_BUFFER = {DRIVE: 15, WALK: 5}
@@ -19,8 +18,7 @@ ARRIVE_BUFFER_METRO = 10
 METRO_ELEVATOR_MINUTES = 3     # 捷運每次進站、出站、轉乘推車搭電梯
 DEPART_BUFFER = 10
 FETCH_CAR_BUFFER = 5           # 回到停車處取車
-HOME_DRIVE_SLACK = 0.10        # 最後開車回家那一段多留 10%（緩衝，不算進 240 分）
-HOME_ARRIVE_BUFFER = 0         # 到家不需要緩衝
+HOME_DRIVE_SLACK = 0.10        # 最後開車回家那一段多留 10%（緩衝，不算進 240 分）；到家不另加緩衝
 
 HOME = 0
 

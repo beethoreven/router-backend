@@ -216,11 +216,12 @@ def earliest_depart(req: PlanRequest, now: datetime) -> int:
     return req.routine.earliest_depart
 
 
-def plan(snapshot: dict, req: PlanRequest, *, now: datetime | None = None) -> dict:
+def plan(snapshot: dict, req: PlanRequest, *, now: datetime | None = None,
+         deadline: Deadline | None = None) -> dict:
     """排不出來回 status=infeasible（不是錯誤）。Google 的必要呼叫失敗時丟 GoogleError。"""
     now = now or timeutil.now()
     today = now.astimezone(timeutil.TAIPEI).date()
-    deadline = Deadline(config.get().request_deadline_seconds)
+    deadline = deadline or Deadline(config.get().request_deadline_seconds)
     weekday = req.day.weekday() < 5 and not snapshot_holiday(snapshot, req.day)
     start = earliest_depart(req, now)
     if start >= req.routine.latest_home:   # 在呼叫任何要計費的 Google API 之前

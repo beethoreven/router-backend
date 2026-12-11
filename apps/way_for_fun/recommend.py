@@ -454,9 +454,10 @@ def _closed_note(c: Candidate) -> str:
     return "這天休館（依開放資料的開放時間）"
 
 
-def recommend(snapshot: dict, req: Request, *, now: datetime | None = None) -> dict:
+def recommend(snapshot: dict, req: Request, *, now: datetime | None = None,
+              deadline: Deadline | None = None) -> dict:
     """Google 的必要呼叫（Route Matrix）失敗時丟 GoogleError；搜尋或確認失敗時改用能用的部分並加註。"""
-    deadline = Deadline(config.get().request_deadline_seconds)
+    deadline = deadline or Deadline(config.get().request_deadline_seconds)
     band = age.band_for(req.months)
     band_index = age.BANDS.index(band)
     radius_m = search_radius_m(req.modes)

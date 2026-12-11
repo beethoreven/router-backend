@@ -102,24 +102,76 @@ def test_google_failure_answers_google_unavailable_and_gives_the_quota_back(clie
     assert routes.autocomplete_quota.used(routes.SITE) == 0
 
 
-def test_daily_quota_is_shared_by_the_whole_site(make_service, fake_google):
+def _from(ip):
+    """模擬經過 Cloudflare 和 Render 的請求：最右邊是 Render 內部的位址，前面是真正的來源。"""
+    return {"X-Forwarded-For": f"{ip}, 172.71.81.179, 10.29.8.12"}
+
+
+def test_daily_quota_is_shared_by_the_whole_site_and_one_ip_gets_half(make_service, fake_google):
     from apps.way_for_fun import routes
 
-    client = PrefixedClient(make_service(dict(ENV, WAY_FOR_FUN__AUTOCOMPLETE_DAILY_LIMIT="2")).test_client())
+    client = PrefixedClient(make_service(dict(ENV, WAY_FOR_FUN__AUTOCOMPLETE_DAILY_LIMIT="4")).test_client())
     body = {"input": "台北", "session_token": TOKEN}
-    assert [client.post("/api/geo/autocomplete", json=body).status_code for _ in range(3)] == [200, 200, 429]
-    resp = client.post("/api/geo/autocomplete", json=body)
-    assert resp.get_json()["code"] == "quota_exceeded"
-    assert len(fake_google.urls(":autocomplete")) == 2
-    assert routes.autocomplete_quota.used(routes.SITE) == 2
+    first = [client.post("/api/geo/autocomplete", json=body, headers=_from("5.5.5.1")) for _ in range(3)]
+    assert [r.status_code for r in first] == [200, 200, 429]
+    assert first[2].get_json()["code"] == "quota_exceeded" and "你今天" in first[2].get_json()["error"]
+    second = [client.post("/api/geo/autocomplete", json=body, headers=_from("5.5.5.2")) for _ in range(2)]
+    assert [r.status_code for r in second] == [200, 200]
+    third = client.post("/api/geo/autocomplete", json=body, headers=_from("5.5.5.3"))
+    assert third.status_code == 429 and third.get_json()["code"] == "quota_exceeded"
+    assert len(fake_google.urls(":autocomplete")) == 4
+    assert routes.autocomplete_quota.used(routes.SITE) == 4
 
 
-def test_per_minute_limit_answers_rate_limited(client, fake_google):
+def test_site_per_minute_limit_counts_every_ip(client, fake_google):
     body = {"input": "台北", "session_token": TOKEN}
-    codes = [client.post("/api/geo/autocomplete", json=body).status_code for _ in range(61)]
+    codes = [client.post("/api/geo/autocomplete", json=body, headers=_from(f"5.5.{i // 200}.{i % 200 + 1}")).status_code
+             for i in range(61)]
     assert codes[:60] == [200] * 60 and codes[60] == 429
-    resp = client.post("/api/geo/autocomplete", json=body)
-    assert resp.get_json()["code"] == "rate_limited"
+    resp = client.post("/api/geo/autocomplete", json=body, headers=_from("5.5.9.9"))
+    assert resp.get_json()["code"] == "rate_limited" and resp.headers["Retry-After"]
+
+
+def test_one_ip_is_limited_per_minute_then_blocked_without_affecting_others(client, fake_google):
+    from apps.way_for_fun import ip_limit
+
+    body = {"input": "台北", "session_token": TOKEN}
+    codes = [client.post("/api/geo/autocomplete", json=body, headers=_from("5.5.5.5")).status_code for _ in range(40)]
+    assert codes == [200] * 40
+    over = [client.post("/api/geo/autocomplete", json=body, headers=_from("5.5.5.5")) for _ in range(3)]
+    assert [r.status_code for r in over] == [429] * 3
+    assert int(over[2].headers["Retry-After"]) == int(ip_limit.BLOCK_SECONDS)
+    # 封鎖中，別的端點也一起擋
+    blocked = client.post("/api/recommend", json=_recommend_body(), headers=_from("5.5.5.5"))
+    assert blocked.status_code == 429 and blocked.get_json()["code"] == "rate_limited"
+    # 其他人不受影響
+    assert client.post("/api/geo/autocomplete", json=body, headers=_from("5.5.5.6")).status_code == 200
+
+
+def test_a_forged_forwarded_for_does_not_escape_the_ip_limit(client, fake_google):
+    body = {"input": "台北", "session_token": TOKEN}
+    codes = [client.post("/api/geo/autocomplete", json=body,
+                         headers={"X-Forwarded-For": f"9.9.{i}.{i}, 5.5.5.7, 172.71.81.179, 10.29.8.12"}).status_code
+             for i in range(41)]
+    assert codes[:40] == [200] * 40 and codes[40] == 429
+
+
+def test_ipv6_is_counted_per_64(client, fake_google):
+    body = {"input": "台北", "session_token": TOKEN}
+    codes = [client.post("/api/geo/autocomplete", json=body, headers=_from(f"2001:db8:1:2::{i + 1:x}")).status_code
+             for i in range(41)]
+    assert codes[:40] == [200] * 40 and codes[40] == 429
+
+
+def test_bad_requests_do_not_spend_the_site_minute_limit(client, fake_google):
+    for i in range(10):
+        resp = client.post("/api/plan", json={"bad": 1}, headers=_from(f"5.5.6.{i + 1}"))
+        assert resp.status_code == 400
+    ok = client.post("/api/recommend", json=_recommend_body(), headers=_from("5.5.6.99"))
+    # 沒有資料庫，停在「資料還在載入」，重點是沒有被全站的每分鐘上限擋下
+    assert ok.status_code == 503 and ok.get_json()["code"] == "data_unavailable"
+    for i in range(6):
+        assert client.post("/api/plan", json={"bad": 1}, headers=_from(f"5.5.7.{i + 1}")).status_code == 400
 
 
 def test_cors_preflights_spend_neither_the_minute_nor_the_daily_limit(client, fake_google):
@@ -179,10 +231,11 @@ def test_recommend_end_to_end_with_the_database(db_client, fake_google):
     assert any(p["name"] == "大同親子館" and p["location"]["lat"] == 25.0634 for p in body["places"])
     assert routes.recommend_quota.used(routes.SITE) == 1
 
+    # 搜尋已經讓 Google 計費之後才失敗：次數不還（不然出錯的請求可以無限次花錢）
     fake_google.failures = {"computeRouteMatrix": (500, None)}
     failed = db_client.post("/api/recommend", json=_recommend_body())
     assert failed.status_code == 503 and failed.get_json()["code"] == "google_unavailable"
-    assert routes.recommend_quota.used(routes.SITE) == 1
+    assert routes.recommend_quota.used(routes.SITE) == 2
 
 
 def test_recommend_daily_and_minute_limits(make_service, db_env, fake_google):
@@ -193,11 +246,17 @@ def test_recommend_daily_and_minute_limits(make_service, db_env, fake_google):
     with db.connection() as conn:
         with conn.cursor() as cur:
             _seed(cur)
-    codes = [client.post("/api/recommend", json=_recommend_body()).status_code for _ in range(4)]
+    codes = [client.post("/api/recommend", json=_recommend_body(), headers=_from(f"5.5.8.{i + 1}")).status_code
+             for i in range(4)]
     assert codes == [200, 200, 200, 429]
     from apps.way_for_fun import routes
 
     client2 = PrefixedClient(make_service(db_env).test_client())
     routes.reset_for_tests()
-    codes = [client2.post("/api/recommend", json=_recommend_body()).status_code for _ in range(7)]
+    codes = [client2.post("/api/recommend", json=_recommend_body(), headers=_from(f"5.5.9.{i + 1}")).status_code
+             for i in range(7)]
     assert codes == [200] * 6 + [429]
+    routes.reset_for_tests()
+    codes = [client2.post("/api/recommend", json=_recommend_body(), headers=_from("5.5.9.200")).status_code
+             for _ in range(5)]
+    assert codes == [200] * 4 + [429]
