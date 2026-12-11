@@ -1,10 +1,17 @@
-"""The diary's version-number rule. Character counts and time live in shared.textutil / shared.timeutil."""
+"""The diary's text rules: the version-number format, and characters a response can't be written with.
+
+Character counts and time live in shared.textutil / shared.timeutil.
+"""
 
 from __future__ import annotations
 
 import re
 
 _VERSION = re.compile(r"^(\d{1,2})\.(\d{1,2})\.(\d{1,2})$")
+
+# Lone surrogates: JSON allows "\ud800", which parses but isn't valid UTF-8, so a response holding one
+# can't be written.
+UNENCODABLE = re.compile("[\ud800-\udfff]")
 
 
 def parse_version(text: object) -> tuple[int, int, int] | None:
@@ -13,3 +20,22 @@ def parse_version(text: object) -> tuple[int, int, int] | None:
         return None
     m = _VERSION.match(text)
     return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def contains(value, pattern: re.Pattern) -> bool:
+    """Whether any dict key or value, or list item, in `value` has a match for `pattern`.
+
+    Walks with its own stack, not recursion: deeply nested JSON can't exhaust Python's recursion limit.
+    """
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if pattern.search(item):
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False

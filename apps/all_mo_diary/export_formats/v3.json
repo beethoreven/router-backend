@@ -1,0 +1,67 @@
+{
+ "format_version": 3,
+ "min_app_version": "1.4.0",
+ "description": "Format 3 data.json (app 1.4.0 on). Each diary has a mood: one of the codes, or null for none. Every field is required.",
+ "root": {
+  "type": "object",
+  "fields": {
+   "format_version": {
+    "type": "int",
+    "const": 3
+   },
+   "user_name": {
+    "type": "string",
+    "min_chars": 1,
+    "max_chars": 8,
+    "nullable": true
+   },
+   "diaries": {
+    "type": "array",
+    "unique": [
+     "id",
+     "day"
+    ],
+    "items": {
+     "type": "object",
+     "fields": {
+      "id": {
+       "type": "uuid4",
+       "unique_in_file": true
+      },
+      "day": {
+       "type": "day"
+      },
+      "title": {
+       "type": "string",
+       "min_chars": 1,
+       "max_chars": 20
+      },
+      "body": {
+       "type": "quill_delta"
+      },
+      "mood": {
+       "type": "enum",
+       "values": [
+        "calm",
+        "happy",
+        "angry",
+        "gloomy",
+        "upset",
+        "nervous"
+       ],
+       "nullable": true
+      },
+      "created_at": {
+       "type": "int",
+       "min": 0
+      },
+      "updated_at": {
+       "type": "int",
+       "min": 0
+      }
+     }
+    }
+   }
+  }
+ }
+}

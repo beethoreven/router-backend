@@ -5,6 +5,10 @@ Google ID token verification is faked: "tok:<sub>:<email>" counts as a valid tok
 
 from __future__ import annotations
 
+import gzip
+import json
+from pathlib import Path
+
 import pytest
 
 from tests.conftest import TEST_DATABASE_URL
@@ -45,6 +49,7 @@ def db_clean(empty_database):
     auth.admin.forget_all()
     routes.check_quota.clear()
     routes.feedback_attempts.clear()
+    routes.convert_quota.clear()
     admin_routes.login_attempts.clear()
     yield
 
@@ -70,3 +75,14 @@ def admin_headers(client, email: str = "admin@example.com") -> dict:
     resp = client.post("/all-mo-diary/api/admin/login", json={"credential": f"tok:{email}:{email}"})
     assert resp.status_code == 200, resp.get_json()
     return {"Authorization": f"Bearer {resp.get_json()['token']}"}
+
+
+APP_DIR = Path(__file__).resolve().parents[2] / "apps" / "all_mo_diary"
+
+
+def load_sample(version: int) -> dict:
+    return json.loads((APP_DIR / "export_formats" / "samples" / f"v{version}.json").read_text(encoding="utf-8"))
+
+
+def gz(data) -> bytes:
+    return gzip.compress(json.dumps(data, ensure_ascii=False).encode("utf-8"))
