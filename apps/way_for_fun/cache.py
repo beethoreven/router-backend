@@ -142,7 +142,10 @@ def _read_from_db() -> dict:
     today = timeutil.taipei_today()
     with db.connection() as conn:
         with conn.cursor() as cur:
+            # ★ 三句 SELECT 要看到同一個時間點的資料：匯入剛好在中間 commit 時，地點和匯入時間才不會對不上。
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             # 每個地點取最新一筆「內容沒變過」的 LLM 分類（classification.py）；原文改過就退回規則的結果。
+            # 現在這一版 prompt 的結果優先：晚收回來的舊版 batch 不會蓋掉新版的分類。
             # 模型拒答、被截斷、JSON 壞掉的那幾筆不算：不能蓋掉同一段原文之前成功的分類。
             # 規則確定不是出遊地點的（family_place=false，例如觀光署的交通場站、溫泉），模型說是也不放回來；
             # 模型很有把握說不是的，也排除。
@@ -154,11 +157,11 @@ def _read_from_db() -> dict:
                           SELECT pc.verified FROM place_classifications pc
                            WHERE pc.place_id = p.id AND pc.content_sha256 = p.content_sha256
                              AND NOT (pc.verified ? 'unknown_reason')
-                           ORDER BY pc.created_at DESC LIMIT 1) c ON true
+                           ORDER BY (pc.prompt_version = %s) DESC, pc.created_at DESC LIMIT 1) c ON true
                     WHERE p.active
                       AND p.family_place IS DISTINCT FROM false
                       AND (c.verified ->> 'family_place')::boolean IS DISTINCT FROM false
-                    ORDER BY p.id""")
+                    ORDER BY p.id""", (classification.PROMPT_VERSION,))
             places = tuple(_place(r) for r in cur.fetchall())
             places, by_id = dedupe(places)
             cur.execute("SELECT date, is_holiday, note FROM holidays WHERE date BETWEEN %s AND %s",

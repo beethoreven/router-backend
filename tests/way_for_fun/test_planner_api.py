@@ -220,3 +220,18 @@ def test_plan_answers_data_unavailable_before_spending_quota(client, google):
     resp = client.post("/api/plan", json=body())
     assert resp.status_code == 503 and resp.get_json()["code"] == "data_unavailable"
     assert routes.plan_quota.used(routes.SITE) == 0 and google.calls == []
+
+
+def test_too_many_plans_at_once_answer_busy_without_spending_quota(client, google, loaded):
+    from apps.way_for_fun import routes
+
+    for _ in range(routes.PLAN_AT_ONCE):
+        assert routes.plan_slots.acquire(blocking=False)
+    try:
+        resp = client.post("/api/plan", json=body())
+        assert resp.status_code == 503 and resp.get_json()["code"] == "busy"
+        assert routes.plan_quota.used(routes.SITE) == 0
+    finally:
+        for _ in range(routes.PLAN_AT_ONCE):
+            routes.plan_slots.release()
+    assert client.post("/api/plan", json=body()).status_code == 200

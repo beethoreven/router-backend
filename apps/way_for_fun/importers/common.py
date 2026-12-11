@@ -3,6 +3,8 @@
 ★ 下載的檔案是外部資料：大小有上限、ZIP 先看解壓後大小再讀、只取需要的欄位，絕不執行裡面的東西。
 ★ 一次匯入是一個交易：寫入新資料、把這次沒出現的地點標成停用，要嘛全部成功、要嘛全部不算。
   筆數比目前少一半以上就整批拒絕（多半是來源壞了或下載不完整），舊資料照常服務。
+  來源真的大幅縮水時，確認過再用 `cli <來源> --allow-shrink` 放行（allow_shrink）。
+★ 同一個來源同時只能有一個匯入（交易內的 advisory lock）：先數目前筆數再寫入，兩個同時跑會互相干擾。
 ★ import_runs 用另一條連線寫，匯入失敗時紀錄才不會跟著回滾。
 """
 
@@ -29,6 +31,10 @@ MAX_DOWNLOAD_BYTES = 60 * 1024 * 1024
 MIN_KEEP_RATIO = 0.5
 DESCRIPTION_LIMIT = 2000
 SHORT_TEXT_LIMIT = 300
+
+
+# CLI 的 --allow-shrink 打開：這一次執行不檢查筆數縮水。只給本機 CLI 用。
+allow_shrink = False
 
 
 class TooFewRows(RuntimeError):
@@ -151,9 +157,10 @@ def save_places(conn, source: str, rows: list[PlaceRow]) -> tuple[int, int]:
     if len(set(ids)) != len(ids):
         raise ValueError(f"{source}: duplicate source_id")
     with conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"way-for-fun:import:{source}",))
         cur.execute("SELECT count(*) FROM places WHERE source = %s AND active", (source,))
         active_now = cur.fetchone()[0]
-        if active_now and len(rows) < active_now * MIN_KEEP_RATIO:
+        if active_now and not allow_shrink and len(rows) < active_now * MIN_KEEP_RATIO:
             raise TooFewRows(f"{source}: {len(rows)} rows this time, {active_now} active now")
         cur.executemany(_UPSERT, [
             (source, r.source_id, r.name, r.address, r.county, r.district, r.lat, r.lng, r.category, r.setting,

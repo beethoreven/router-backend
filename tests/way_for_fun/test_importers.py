@@ -210,6 +210,16 @@ def test_a_much_smaller_import_is_refused(db_config):
         assert conn.execute("SELECT count(*) FROM places WHERE active").fetchone()[0] == 10
 
 
+def test_allow_shrink_lets_a_confirmed_smaller_import_through(db_config, monkeypatch):
+    from apps.way_for_fun import db
+
+    with db.connection() as conn:
+        common.save_places(conn, "tourism", [_row(str(i)) for i in range(10)])
+    monkeypatch.setattr(common, "allow_shrink", True)
+    with db.connection() as conn:
+        assert common.save_places(conn, "tourism", [_row("0"), _row("1")]) == (2, 8)
+
+
 def test_tourism_run_records_the_import_and_skips_when_unchanged(db_config, monkeypatch):
     from apps.way_for_fun import db
 

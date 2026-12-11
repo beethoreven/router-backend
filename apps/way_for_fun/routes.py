@@ -8,7 +8,7 @@
     POST /api/geo/resolve        選好的地址 → 座標
 
 錯誤一律回 {"error": 給人看的訊息, "code": 代碼}：bad_request、not_configured、quota_exceeded、
-rate_limited、google_unavailable、data_unavailable。
+rate_limited、google_unavailable、data_unavailable、busy（同時在排的行程太多）。
 
 防濫用（沒有登入；細節見 ip_limit.py）：每支會花 Google 額度的端點依序檢查
   1. 每個 IP 的每分鐘上限（不管輸入對不對都算）。一直超過的封鎖 10 分鐘。
@@ -23,6 +23,7 @@ rate_limited、google_unavailable、data_unavailable。
 
 from __future__ import annotations
 
+import threading
 from datetime import datetime, timezone
 
 from flask import Flask, jsonify, request
@@ -52,6 +53,11 @@ IP_PER_MINUTE = {"recommend": 4, "plan": 6, "autocomplete": 40, "resolve": 10}
 # 每個 IP 每天最多用掉全站每日上限的幾分之幾。全站的上限預設 40、40、300、100（config.py），
 # 一個 IP 最多用一半：一個人沒辦法把整天的額度用完；正常一家人一天也用不到這麼多。
 IP_DAILY_SHARE = 0.5
+
+# 同時最多排幾個行程。每個最多佔 8 秒 CPU（planner），router 是 5 個 App 共用一個程序，
+# 同時排太多會拖慢其他 App。滿了就請使用者過幾秒再試，不扣任何次數。
+PLAN_AT_ONCE = 2
+plan_slots = threading.BoundedSemaphore(PLAN_AT_ONCE)
 
 site_limiter = ip_limit.Limiter()
 ip_limiter = ip_limit.Limiter()
@@ -187,17 +193,22 @@ def register(app: Flask) -> None:
         snap = cache.public.ensure_loaded()
         if snap is None:
             return _error("地點資料還在載入，請過一分鐘再試", "data_unavailable", 503)
-        if refused := _take_daily("plan"):
-            return refused
-        deadline = Deadline(config.get().request_deadline_seconds)
+        if not plan_slots.acquire(blocking=False):
+            return _error("現在排行程的人比較多，請過幾秒再試", "busy", 503)
         try:
-            return jsonify(planner.plan(snap, req, deadline=deadline))
-        except GoogleError:
-            _give_back("plan", deadline)
-            return _google_unavailable()
-        except Exception:
-            _give_back("plan", deadline)
-            raise
+            if refused := _take_daily("plan"):
+                return refused
+            deadline = Deadline(config.get().request_deadline_seconds)
+            try:
+                return jsonify(planner.plan(snap, req, deadline=deadline))
+            except GoogleError:
+                _give_back("plan", deadline)
+                return _google_unavailable()
+            except Exception:
+                _give_back("plan", deadline)
+                raise
+        finally:
+            plan_slots.release()
 
     @app.post("/api/geo/autocomplete")
     def autocomplete():
