@@ -1,7 +1,7 @@
 {
  "format_version": 3,
- "min_app_version": "1.4.0",
- "description": "Format 3 data.json (app 1.4.0 on). Each diary has a mood: one of the codes, or null for none. Every field is required.",
+ "min_app_version": "2.0.0",
+ "description": "Format 3 data.json (app 2.0.0 on). Each diary has a mood: one of the codes, or null for none. Every field is required.",
  "root": {
   "type": "object",
   "fields": {
