@@ -1,0 +1,33 @@
+{
+ "format_version": 3,
+ "user_name": "小明",
+ "diaries": [
+  {
+   "id": "6f1c2a9e-3b4d-4e8f-9a1b-2c3d4e5f6a71",
+   "day": "2026-11-10",
+   "title": "下雨天",
+   "body": "[{\"insert\":\"下雨天，\"},{\"insert\":\"在家看書\",\"attributes\":{\"bold\":true}},{\"insert\":\"\\n\"}]",
+   "mood": "calm",
+   "created_at": 1762740000001,
+   "updated_at": 1762750000001
+  },
+  {
+   "id": "6f1c2a9e-3b4d-4e8f-9a1b-2c3d4e5f6a72",
+   "day": "2026-11-11",
+   "title": "有影片",
+   "body": "[{\"insert\":{\"diary_video\":\"{\\\"id\\\": \\\"vid-1\\\", \\\"cover\\\": \\\"img-2\\\", \\\"w\\\": 1080, \\\"h\\\": 608, \\\"ms\\\": 8000}\"}},{\"insert\":\"\\n\"}]",
+   "mood": null,
+   "created_at": 1762740000002,
+   "updated_at": 1762750000002
+  },
+  {
+   "id": "6f1c2a9e-3b4d-4e8f-9a1b-2c3d4e5f6a73",
+   "day": "2026-11-12",
+   "title": "有圖",
+   "body": "[{\"insert\":\"有圖\\n\"},{\"insert\":{\"diary_image\":\"{\\\"id\\\": \\\"img-1\\\", \\\"w\\\": 960, \\\"h\\\": 720}\"}},{\"insert\":\"\\n\"}]",
+   "mood": "nervous",
+   "created_at": 1762740000003,
+   "updated_at": 1762750000003
+  }
+ ]
+}

@@ -27,6 +27,8 @@ class DiaryConfig:
     cache_retry_seconds: int = 30
     daily_check_limit: int = 10
     feedback_daily_limit: int = 3
+    # Converting an old export file (each one is the user's whole diary, held in memory).
+    convert_daily_limit: int = 5
     feedback_retention_days: int = 90
     feedback_table_limit_mb: int = 150
     session_idle_days: int = 90
@@ -48,6 +50,7 @@ class DiaryConfig:
             cache_retry_seconds=s.int("CACHE_RETRY_SECONDS", 30),
             daily_check_limit=s.int("DAILY_CHECK_LIMIT", 10),
             feedback_daily_limit=s.int("FEEDBACK_DAILY_LIMIT", 3),
+            convert_daily_limit=s.int("CONVERT_DAILY_LIMIT", 5),
             feedback_retention_days=s.int("FEEDBACK_RETENTION_DAYS", 90),
             feedback_table_limit_mb=s.int("FEEDBACK_TABLE_LIMIT_MB", 150),
             session_idle_days=s.int("SESSION_IDLE_DAYS", 90),

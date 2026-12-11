@@ -1,0 +1,55 @@
+{
+ "format_version": 2,
+ "min_app_version": "1.1.0",
+ "description": "Format 2 data.json (app 1.1.0 to 1.3.0). Same fields as format 1; a body may embed videos, which travel as videos/<id>.mp4 in the zip.",
+ "root": {
+  "type": "object",
+  "fields": {
+   "format_version": {
+    "type": "int",
+    "const": 2
+   },
+   "user_name": {
+    "type": "string",
+    "min_chars": 1,
+    "max_chars": 8,
+    "nullable": true
+   },
+   "diaries": {
+    "type": "array",
+    "unique": [
+     "id",
+     "day"
+    ],
+    "items": {
+     "type": "object",
+     "fields": {
+      "id": {
+       "type": "uuid4",
+       "unique_in_file": true
+      },
+      "day": {
+       "type": "day"
+      },
+      "title": {
+       "type": "string",
+       "min_chars": 1,
+       "max_chars": 20
+      },
+      "body": {
+       "type": "quill_delta"
+      },
+      "created_at": {
+       "type": "int",
+       "min": 0
+      },
+      "updated_at": {
+       "type": "int",
+       "min": 0
+      }
+     }
+    }
+   }
+  }
+ }
+}
