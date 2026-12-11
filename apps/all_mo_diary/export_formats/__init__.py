@@ -38,7 +38,7 @@ def _v1_to_v2(data: dict) -> tuple[dict, list[dict]]:
 
 
 def _v2_to_v3(data: dict) -> tuple[dict, list[dict]]:
-    """Format 2 → 3 (app 1.4.0): every diary gets a mood. Older diaries have none, so it is null."""
+    """Format 2 → 3 (app 2.0.0): every diary gets a mood. Older diaries have none, so it is null."""
     data = copy.deepcopy(data)
     diaries = []
     for diary in data.get("diaries", []):
