@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import gzip
+import json
 import time
 import uuid
 
@@ -203,6 +204,26 @@ def test_feedback_received_duplicate_and_limit(diary):
     assert diary.post(FEEDBACK, json=_feedback(), headers=pass_for()).status_code == 201
     assert diary.post(FEEDBACK, json=_feedback(), headers=pass_for()).status_code == 201
     assert diary.post(FEEDBACK, json=_feedback(), headers=pass_for()).status_code == 429
+
+
+@pytest.mark.parametrize("change", [
+    {"description": "搜尋\u0000很好用"},
+    {"description": "搜尋\ud800很好用"},
+    {"snapshot": {"list": [{"deep": ["x", "y\u0000"]}]}},
+])
+def test_feedback_the_database_cannot_store_is_400(diary, change):
+    """Plain json.dumps writes non-ASCII as \\uXXXX: the only way a lone surrogate can be sent."""
+    body = json.dumps(_feedback(**change)).encode("ascii")
+    resp = diary.post(FEEDBACK, data=body, content_type="application/json", headers=pass_for())
+    assert resp.status_code == 400 and resp.get_json()["code"] == "bad_request"
+    assert diary.post(FEEDBACK, json=_feedback(description="很好用 😊\n第二行"), headers=pass_for()).status_code == 201
+
+
+def test_feedback_without_a_pass_is_refused_before_its_body_is_read(diary, monkeypatch):
+    from shared import payload
+
+    monkeypatch.setattr(payload, "read_json", lambda *a, **k: pytest.fail("read the body"))
+    assert diary.post(FEEDBACK, data=b"not json", headers={"Authorization": "Bearer no"}).status_code == 401
 
 
 def test_feedback_attachment_rules(diary):
