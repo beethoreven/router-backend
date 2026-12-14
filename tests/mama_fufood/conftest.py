@@ -58,12 +58,13 @@ class PrefixedClient:
 
 
 def _reset_memory():
-    from apps.mama_fufood import admin_routes, auth, cache, db, routes
+    from apps.mama_fufood import admin_routes, auth, cache, db, latest_release, routes
 
     db.database.reset_for_tests()
     cache.public.reset_for_tests()
     auth.admin.forget_all()
     routes.check_quota.clear()
+    latest_release.reset()
     routes.convert_quota.clear()
     routes.feedback_attempts.clear()
     admin_routes.login_attempts.clear()

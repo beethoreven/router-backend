@@ -21,7 +21,7 @@ from shared import google_auth, payload, timeutil
 from shared.quota import DailyCounter
 from shared.textutil import graphemes
 
-from . import cache, config, db, export_formats
+from . import cache, config, db, export_formats, latest_release
 from . import feedback as feedback_db
 from . import textutil
 from .auth import app_pass, rejections, secret
@@ -154,6 +154,8 @@ def check():
         "force_update": force,
         "force_reason": cfg["force_reason"] if force else "",
         "update_url": cfg["update_url"],
+        # 有安裝檔的最新版本;不知道(例如連不上 GitHub)是 None。
+        "latest_version": latest_release.current(),
         "checks_left": max(config.get().daily_check_limit - check_quota.used(claims["sub"]), 0),
         "server_time": timeutil.now().isoformat(),
         "datasets": {},

@@ -41,6 +41,9 @@ class MamaFufoodConfig:
     auth_cache_ttl_seconds: int = 30
     # 第一個請求進來時在背景載入公用資料快取。只有測試會關掉。
     start_cache_loader: bool = True
+    # App 的 Release 在哪個公開的 repo(每日檢查會回報最新版本);空白就不查。
+    app_repo: str = "beethoreven/mama-fufood-app"
+    latest_release_ttl_seconds: int = 3600
 
     @classmethod
     def from_settings(cls, s: AppSettings) -> "MamaFufoodConfig":
@@ -60,6 +63,8 @@ class MamaFufoodConfig:
             session_idle_days=s.int("SESSION_IDLE_DAYS", 90),
             auth_cache_ttl_seconds=s.int("AUTH_CACHE_TTL_SECONDS", 30),
             start_cache_loader=s.text("START_CACHE_LOADER", "1") != "0",
+            app_repo=s.text("APP_REPO", cls.app_repo),
+            latest_release_ttl_seconds=s.int("LATEST_RELEASE_TTL_SECONDS", 3600),
         )
 
 
