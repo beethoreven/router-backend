@@ -32,6 +32,7 @@ MOUNTS: tuple[Mount, ...] = (
     Mount("fireless-war", "apps.fireless_war.app:create_app"),
     Mount("mama-stocker", "apps.mama_stocker.app:create_app"),
     Mount("way-for-fun", "apps.way_for_fun.app:create_app"),
+    Mount("all-know-note", "apps.all_know_note.app:create_app"),
 )
 
 
