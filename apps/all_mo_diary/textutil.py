@@ -1,4 +1,4 @@
-"""The diary's text rules: the version-number format, and characters a response can't be written with.
+"""The diary's text rules: the version-number format, and characters a response or the database can't hold.
 
 Character counts and time live in shared.textutil / shared.timeutil.
 """
@@ -12,6 +12,9 @@ _VERSION = re.compile(r"^(\d{1,2})\.(\d{1,2})\.(\d{1,2})$")
 # Lone surrogates: JSON allows "\ud800", which parses but isn't valid UTF-8, so a response holding one
 # can't be written.
 UNENCODABLE = re.compile("[\ud800-\udfff]")
+
+# What Postgres can't store: those, and NUL (neither text nor jsonb takes it).
+UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
 
 
 def parse_version(text: object) -> tuple[int, int, int] | None:

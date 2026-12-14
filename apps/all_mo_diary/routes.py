@@ -167,6 +167,9 @@ def _short_text(body: dict, key: str, max_len: int) -> str:
 def _parse_feedback(body) -> dict:
     if not isinstance(body, dict):
         raise payload.PayloadError("內容格式不對")
+    # Refused here, not as a 500 at the insert.
+    if textutil.contains(body, textutil.UNSTORABLE):
+        raise payload.PayloadError("內容有無法處理的字元，請刪掉特殊符號後再送出")
     fid = body.get("id")
     if not isinstance(fid, str) or not _UUID4.match(fid):
         raise payload.PayloadError("意見回饋編號的格式不對")
@@ -219,15 +222,19 @@ def _parse_feedback(body) -> dict:
 
 @bp.post("/api/v1/feedback")
 def submit_feedback():
-    """One feedback report. Re-sending the same id answers 200 duplicate without using quota."""
+    """One feedback report. Re-sending the same id answers 200 duplicate without using quota.
+
+    ★ The pass is checked before the body (up to about 1.6 MB) is read: a request without a valid
+      pass gets nothing read or parsed.
+    """
+    claims, err = authenticate()
+    if err:
+        return err
     try:
         body = payload.read_json(request, FEEDBACK_MAX_BODY)
     except payload.PayloadError as exc:
         rejections.note("bad body")
         return _error(exc.status, exc.code, str(exc))
-    claims, err = authenticate()
-    if err:
-        return err
     try:
         row = _parse_feedback(body)
     except payload.PayloadError as exc:
