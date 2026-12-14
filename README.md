@@ -26,6 +26,7 @@ https://router-backend-3hl2.onrender.com
   /mama-stocker/...  LINE 股票資訊 bot（apps/mama_stocker）
   /fireless-war/...  願浮沉2：無火戰爭（apps/fireless_war）
   /way-for-fun/...   寶寶走走（apps/way_for_fun）
+  /all-know-note/... 全知筆記（apps/all_know_note）
 ```
 
 各 App 的 API、資料與上線步驟，寫在各自專案的 README。
@@ -172,7 +173,7 @@ uv pip compile requirements-dev.in --generate-hashes --python-version 3.15 --no-
 
 ## Part C. 環境變數總覽
 
-每個變數都要加上 App 的前綴（`ALL_MO_DIARY__`、`MAMA_FUFOOD__`、`MAMA_STOCKER__`、`FIRELESS_WAR__`、`WAY_FOR_FUN__` 這種形式，見上面的規則）。各變數的意思與是否必填，見各 App 專案的 README。
+每個變數都要加上 App 的前綴（`ALL_MO_DIARY__`、`MAMA_FUFOOD__`、`MAMA_STOCKER__`、`FIRELESS_WAR__`、`WAY_FOR_FUN__`、`ALL_KNOW_NOTE__` 這種形式，見上面的規則）。各變數的意思與是否必填，見各 App 專案的 README。
 
 | App | 用到的變數 |
 |---|---|
@@ -181,6 +182,7 @@ uv pip compile requirements-dev.in --generate-hashes --python-version 3.15 --no-
 | mama-stocker | `DATABASE_URL`、`LINE_CHANNEL_SECRET`、`LINE_CHANNEL_ACCESS_TOKEN`、選填的 `DRY_RUN_KEY` 與逾時 |
 | fireless-war | `GOOGLE_CLIENT_ID`、`PERMITTED_USERS`、`SERVICE_ACCOUNT_JSON`、`DRIVE_FOLDER_ID`、`APPS_SCRIPT_URL`、`APPS_SCRIPT_SECRET`、`ALLOWED_ORIGINS` |
 | way-for-fun | `DATABASE_URL`、`GOOGLE_MAPS_API_KEY`、`ALLOWED_ORIGINS`，以及幾個選填的每日上限與逾時（`ANTHROPIC_API_KEY` 只在本機的離線分類用，不放 Render） |
+| all-know-note | `DATABASE_URL`、`GOOGLE_CLIENT_ID`、`SESSION_SECRET`、`ALLOWED_ORIGINS`、`FIRST_ADMIN_EMAIL`、`GITHUB_TOKEN`、`FONTS_REPO`、`APP_REPO`，以及幾個選填的上限與逾時 |
 
 `DATABASE_URL` 與 `SESSION_SECRET` 每個 App 都必須不同，相同的話服務起不來。
 
@@ -214,6 +216,7 @@ https://router-backend-3hl2.onrender.com
   /mama-stocker/...  mama-stocker, a LINE stock-info bot (apps/mama_stocker)
   /fireless-war/...  fireless-war (apps/fireless_war)
   /way-for-fun/...   way-for-fun (apps/way_for_fun)
+  /all-know-note/... all-know-note (apps/all_know_note)
 ```
 
 Each app's API, data and go-live steps are in its own project's README.
@@ -360,7 +363,7 @@ With hashes in the file, pip requires every package to match its hash; Render's 
 
 ## Part C. Environment variables
 
-Every variable needs the app's prefix (`ALL_MO_DIARY__`, `MAMA_FUFOOD__`, `MAMA_STOCKER__`, `FIRELESS_WAR__`, `WAY_FOR_FUN__`, following the rule above). What each variable means and whether it is required is in each app's project README.
+Every variable needs the app's prefix (`ALL_MO_DIARY__`, `MAMA_FUFOOD__`, `MAMA_STOCKER__`, `FIRELESS_WAR__`, `WAY_FOR_FUN__`, `ALL_KNOW_NOTE__`, following the rule above). What each variable means and whether it is required is in each app's project README.
 
 | App | Variables it uses |
 |---|---|
@@ -369,5 +372,6 @@ Every variable needs the app's prefix (`ALL_MO_DIARY__`, `MAMA_FUFOOD__`, `MAMA_
 | mama-stocker | `DATABASE_URL`, `LINE_CHANNEL_SECRET`, `LINE_CHANNEL_ACCESS_TOKEN`, optional `DRY_RUN_KEY` and timeouts |
 | fireless-war | `GOOGLE_CLIENT_ID`, `PERMITTED_USERS`, `SERVICE_ACCOUNT_JSON`, `DRIVE_FOLDER_ID`, `APPS_SCRIPT_URL`, `APPS_SCRIPT_SECRET`, `ALLOWED_ORIGINS` |
 | way-for-fun | `DATABASE_URL`, `GOOGLE_MAPS_API_KEY`, `ALLOWED_ORIGINS`, plus some optional daily limits and timeouts (`ANTHROPIC_API_KEY` is only for the offline classification on a local machine, not on Render) |
+| all-know-note | `DATABASE_URL`, `GOOGLE_CLIENT_ID`, `SESSION_SECRET`, `ALLOWED_ORIGINS`, `FIRST_ADMIN_EMAIL`, `GITHUB_TOKEN`, `FONTS_REPO`, `APP_REPO`, plus some optional limits and timeouts |
 
 `DATABASE_URL` and `SESSION_SECRET` must differ between apps; if two match, the service won't start.
