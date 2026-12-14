@@ -222,6 +222,26 @@ def test_app_config_validation(client):
     assert ok.status_code == 200 and ok.get_json()["announcement"] == "週末維護"
 
 
+def test_a_failed_cache_reload_is_reported_not_taken_for_a_failed_save(client, monkeypatch):
+    from apps.all_know_note import cache
+
+    admin = admin_headers(client)
+    assert client.put(f"{ADMIN}/app-config", json={"announcement": "一"}, headers=admin).get_json()["cache_reloaded"] is True
+    reload = cache.public.reload
+
+    def down():
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(cache.public, "reload", down)
+    saved = client.put(f"{ADMIN}/app-config", json={"announcement": "二"}, headers=admin)
+    assert saved.status_code == 200
+    assert saved.get_json()["announcement"] == "二" and saved.get_json()["cache_reloaded"] is False
+    assert _check(client).get_json()["announcement"] == "一", "the old copy is still served"
+    monkeypatch.setattr(cache.public, "reload", reload)
+    assert client.post(f"{ADMIN}/cache/reload", headers=admin).status_code == 200
+    assert _check(client).get_json()["announcement"] == "二"
+
+
 def test_cors_only_for_the_admin_console(client):
     resp = client.options(f"{ADMIN}/overview", headers={"Origin": "http://localhost:8011",
                                                        "Access-Control-Request-Method": "GET"})

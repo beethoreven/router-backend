@@ -53,7 +53,9 @@ def _reload_cache() -> bool:
     try:
         cache.public.reload()
         return True
-    except Exception:  # noqa: BLE001 — already written; the background loader or "reload" fixes it later
+    except Exception:  # noqa: BLE001 — the write is done, so this must not look like a failed write
+        # The old copy stays until someone presses "reload" or the service restarts: every caller
+        # reports it (cache_reloaded) so the console can say so.
         return False
 
 
@@ -226,8 +228,8 @@ def get_app_config():
 @require_admin
 def put_app_config():
     _edit(app_config.update, _body(), g.admin_email)
-    _reload_cache()
-    return jsonify(_edit(app_config.get))
+    reloaded = _reload_cache()
+    return jsonify({**_edit(app_config.get), "cache_reloaded": reloaded})
 
 
 # ── Feedback ──────────────────────────────────────────────────
