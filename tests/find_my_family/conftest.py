@@ -23,6 +23,8 @@ ENV = {
     "FIND_MY_FAMILY__FIRST_ADMIN_EMAIL": FIRST_ADMIN,
     "FIND_MY_FAMILY__ALLOWED_ORIGINS": "http://localhost:8010",
     "FIND_MY_FAMILY__START_CACHE_LOADER": "0",
+    # 測試不連 GitHub;要測「有新版本」的測試自己換掉 latest_release.current。
+    "FIND_MY_FAMILY__APP_REPO": "",
 }
 
 
@@ -50,13 +52,14 @@ class PrefixedClient:
 
 
 def _reset_memory():
-    from apps.find_my_family import auth, db, routes
+    from apps.find_my_family import auth, db, latest_release, routes
     from apps.find_my_family.state import family
 
     db.database.reset_for_tests()
     family.reset_for_tests()
     auth.limiter.clear()
     routes.login_attempts.clear()
+    latest_release.reset()
 
 
 @pytest.fixture

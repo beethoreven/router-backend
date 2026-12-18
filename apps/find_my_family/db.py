@@ -11,6 +11,7 @@
     locations        位置點。只有 active 成員超過 24 小時的點會被刪(寫入時順便刪);
                      removed 成員的點保留,直到管理員在後台刪除。
     login_attempts   登入紀錄:時間、email、結果。不記 IP。保留 30 天(寫入時順便刪)。
+    app_versions     每個平台的最低可用版本、強制更新的原因與更新連結(versions.py)。
     admin_audit_log  管理員的操作紀錄(shared.audit_log)。
 
 ★ 心跳不寫資料庫(只更新記憶體,state.py):心跳每 30 分鐘一次,寫進資料庫的話 Neon 永遠不會休眠,
@@ -24,7 +25,7 @@ from datetime import datetime
 from shared import audit_log
 from shared.database import Database
 
-from . import config
+from . import config, versions
 
 SOURCES = ("android", "ios", "web")
 
@@ -67,6 +68,7 @@ USER_COLUMNS = "id, email, google_sub, display_name, color, is_admin, status, cr
 def _create_tables(cur) -> None:
     cur.execute(_DDL)
     cur.execute(audit_log.schema_sql("admin_audit_log"))
+    cur.execute(versions.SCHEMA)
 
 
 # ★ schema_lock 不能改:連同一個資料庫的其他行程(例如重疊的部署)要排同一把鎖,建表才不會互撞。
