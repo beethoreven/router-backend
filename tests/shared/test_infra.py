@@ -166,6 +166,39 @@ def test_snapshot_cache_failure_keeps_old_copy_and_waits_between_attempts():
     assert cache.snapshot() is None
 
 
+def test_snapshot_background_retry_backs_off_up_to_the_cap(monkeypatch):
+    """A database that stays down is retried less and less often, never more than every 30 min."""
+    from shared import snapshot_cache
+    calls = {"n": 0}
+
+    def down_then_up():
+        calls["n"] += 1
+        if calls["n"] <= 9:
+            raise RuntimeError("db unreachable")
+        return {"v": 1}
+
+    waits = []
+    monkeypatch.setattr(snapshot_cache.time, "sleep", waits.append)
+    cache = SnapshotCache("t", load=down_then_up, retry_seconds=lambda: 30)
+    cache._retry_until_loaded()
+    assert waits == [30, 60, 120, 240, 480, 960, 1800, 1800, 1800]
+    assert cache.snapshot() == {"v": 1}
+
+
+def test_snapshot_background_retry_stops_once_a_request_loaded_it(monkeypatch):
+    from shared import snapshot_cache
+    cache = SnapshotCache("t", load=lambda: (_ for _ in ()).throw(RuntimeError("down")), retry_seconds=lambda: 30)
+    waits = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        cache._snapshot = {"v": "from a request"}  # e.g. ensure_loaded() succeeded meanwhile
+
+    monkeypatch.setattr(snapshot_cache.time, "sleep", sleep)
+    cache._retry_until_loaded()
+    assert waits == [30]
+
+
 def test_snapshot_loader_starts_once_and_only_when_enabled(monkeypatch):
     starts = []
     monkeypatch.setattr(threading.Thread, "start", lambda self: starts.append(self.name))
