@@ -20,7 +20,7 @@ from flask import Blueprint, g, jsonify, request
 from shared import google_auth, payload, timeutil
 from shared.quota import DailyCounter
 
-from . import config, db, geo
+from . import config, db, geo, versions
 from .auth import app_pass, error, is_admin, member_required, rejections, secret
 from .state import family
 
@@ -120,10 +120,19 @@ def session():
 @bp.get("/api/v1/me")
 @member_required()
 def me():
-    """開 App、開網頁時呼叫:確認還在名單上,順便拿到是不是管理員。通行證用了 30 天以上就換一張新的。"""
+    """開 App、開網頁時呼叫:確認還在名單上,順便拿到是不是管理員。通行證用了 30 天以上就換一張新的。
+
+    App 另外帶 ?platform=android&app_version=x.y.z,回應的 "app" 說要不要強制更新、有沒有新版本
+    (versions.py)。只讀記憶體。
+    """
     m = g.member
     body = {"member": {**public_member(m), "email": m["email"], "is_admin": is_admin(m)},
             "config": config.get().public()}
+    platform, app_version = request.args.get("platform"), request.args.get("app_version")
+    if platform and app_version:
+        app_status = versions.status(family.app_versions, platform, app_version)
+        if app_status is not None:
+            body["app"] = app_status
     if g.renew:
         token, exp = app_pass.issue(secret(), m["google_sub"], m["email"])
         body["renewed"] = {"token": token, "expires_at_ms": exp * 1000}

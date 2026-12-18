@@ -11,6 +11,7 @@ admin_audit_log(shared.audit_log 的 hook,只記時間、帳號、動作、對�
 - 第一位管理員(FIND_MY_FAMILY__FIRST_ADMIN_EMAIL)不能被移出、不能拿掉管理員;
   沒有設第一位管理員時,最後一位使用中的管理員也不能被移出或拿掉管理員。
 - 改完先寫資料庫,成功後重新載入記憶體裡的名單(state.family.reload()),權限在同一個請求裡就生效。
+- App 版本:每個平台的最低可用版本(強制更新)與原因,見 versions.py。
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from flask import Blueprint, g, jsonify, request
 from shared import payload
 from shared.textutil import graphemes
 
-from . import config, db
+from . import config, db, latest_release, versions
 from .auth import audit, error, is_admin, member_required
 from .routes import DEFAULT_COLOR, ms
 from .state import family
@@ -232,3 +233,53 @@ def login_page():
             cur.execute("SELECT at, email, result FROM login_attempts ORDER BY id DESC LIMIT 100")
             rows = cur.fetchall()
     return jsonify({"rows": [{"at_ms": ms(r[0]), "email": r[1], "result": r[2]} for r in rows]})
+
+
+# ── App 版本(強制更新) ─────────────────────────────────────
+
+def _version_out(row: dict) -> dict:
+    return {"platform": row["platform"], "min_version": row["min_version"], "force_reason": row["force_reason"],
+            "update_url": row["update_url"], "default_update_url": versions.default_update_url(row["platform"]),
+            "updated_at_ms": ms(row["updated_at"]), "updated_by": row["updated_by"]}
+
+
+@bp.get("/api/v1/admin/app-versions")
+@member_required(admin=True)
+def list_app_versions():
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            rows = versions.all_rows(cur)
+    return jsonify({"platforms": [_version_out(rows[p]) for p in versions.PLATFORMS if p in rows],
+                    "latest_android": latest_release.current()})
+
+
+@bp.put("/api/v1/admin/app-versions/<platform>")
+@member_required(admin=True)
+def update_app_version(platform: str):
+    """設定最低可用版本與原因。比這個版本舊的 App 會被擋住畫面,寫明原因;背景回報照常。"""
+    if platform not in versions.PLATFORMS:
+        return error(404, "not_found", "沒有這個平台")
+    g.audit_target = platform
+    body = payload.read_json(request, ADMIN_MAX_BYTES)
+    if not isinstance(body, dict):
+        return error(400, "bad_request", "格式不正確")
+    min_version = body.get("min_version")
+    if versions.parse_version(min_version) is None:
+        return error(400, "bad_version", "最低可用版本要寫成 x.y.z,例如 0.2.0")
+    reason = body.get("force_reason", "")
+    url = body.get("update_url", "")
+    if not isinstance(reason, str) or len(reason.strip()) > versions.MAX_REASON:
+        return error(400, "bad_reason", f"原因要在 {versions.MAX_REASON} 字以內")
+    if not isinstance(url, str) or len(url.strip()) > versions.MAX_URL:
+        return error(400, "bad_url", "更新連結太長")
+    url = url.strip()
+    if url and not url.startswith("https://"):
+        return error(400, "bad_url", "更新連結要以 https:// 開頭")
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE app_versions SET min_version = %s, force_reason = %s, update_url = %s,"
+                " updated_at = now(), updated_by = %s WHERE platform = %s",
+                (min_version.strip(), reason.strip(), url, g.member["email"], platform))
+    family.reload()
+    return jsonify({"ok": True})

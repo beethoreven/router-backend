@@ -56,6 +56,11 @@ class FindMyFamilyConfig:
     login_log_retention_days: int = 30
     audit_retention_days: int = 180
 
+    # ── App 版本 ──
+    # Android App 的 Release 在哪個公開的 repo(用來查最新版本);空白就不查。
+    app_repo: str = "beethoreven/find-my-family-app"
+    latest_release_ttl_seconds: int = 3600
+
     # 第一個請求進來時在背景載入記憶體副本。只有測試會關掉。
     start_cache_loader: bool = True
 
@@ -83,6 +88,8 @@ class FindMyFamilyConfig:
             login_attempts_per_day=s.int("LOGIN_ATTEMPTS_PER_DAY", d.login_attempts_per_day),
             login_log_retention_days=s.int("LOGIN_LOG_RETENTION_DAYS", d.login_log_retention_days),
             audit_retention_days=s.int("AUDIT_RETENTION_DAYS", d.audit_retention_days),
+            app_repo=s.text("APP_REPO", d.app_repo),
+            latest_release_ttl_seconds=s.int("LATEST_RELEASE_TTL_SECONDS", d.latest_release_ttl_seconds),
             start_cache_loader=s.text("START_CACHE_LOADER", "1") != "0",
         )
 

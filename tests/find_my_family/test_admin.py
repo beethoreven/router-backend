@@ -17,6 +17,7 @@ ADMIN_PATHS = [
     ("patch", "/api/v1/admin/members/1"), ("get", "/api/v1/admin/members/1/locations"),
     ("delete", "/api/v1/admin/members/1/locations"), ("get", "/api/v1/admin/audit"),
     ("get", "/api/v1/admin/logins"),
+    ("get", "/api/v1/admin/app-versions"), ("put", "/api/v1/admin/app-versions/android"),
 ]
 
 

@@ -23,7 +23,7 @@ from datetime import datetime, timedelta
 
 from shared import timeutil
 
-from . import config, db
+from . import config, db, versions
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +42,7 @@ class FamilyState:
         with self._lock:
             self.loaded = False
             self.members: dict[int, dict] = {}
+            self.app_versions: dict[str, dict] = {}
             self._by_sub: dict[str, int] = {}
             self._points: dict[int, list[dict]] = {}
             self._last_seen: dict[int, datetime] = {}
@@ -58,12 +59,14 @@ class FamilyState:
             with conn.cursor() as cur:
                 users = db.all_users(cur)
                 rows = db.recent_points(cur, since)
+                app_versions = versions.all_rows(cur)
         points: dict[int, list[dict]] = {}
         for user_id, lat, lng, acc, recorded_at, source in rows:
             points.setdefault(user_id, []).append(
                 {"lat": lat, "lng": lng, "accuracy_m": acc, "recorded_at": recorded_at, "source": source})
         with self._lock:
             self.members = {u["id"]: u for u in users}
+            self.app_versions = app_versions
             self._by_sub = {u["google_sub"]: u["id"] for u in users if u["google_sub"]}
             self._points = points
             for user_id, pts in points.items():
