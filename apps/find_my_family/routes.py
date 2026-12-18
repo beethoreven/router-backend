@@ -1,0 +1,296 @@
+"""家人用的 API:登入、回報位置與心跳、全家地圖、軌跡。
+
+全部都在 /api/v1 底下,與平台無關:Android、之後的 iOS 與網頁用同一套。時間一律是 Unix 毫秒
+(`*_ms`),座標是 WGS84 的十進位經緯度。
+
+登入時用 Google ID Token 換一張通行證(auth.app_pass),之後每一支都帶通行證
+(Authorization: Bearer ...)。沒帶或無效的請求直接拒絕:不碰資料庫。
+連不上 Google 時回 503(shared.flask_app),App 保持登入、晚點再試。
+
+★ 只有「有新的位置點」與登入會碰資料庫;心跳、讀地圖、讀軌跡只讀寫記憶體(state.py)。
+"""
+
+from __future__ import annotations
+
+import math
+from datetime import datetime, timedelta, timezone
+
+from flask import Blueprint, g, jsonify, request
+
+from shared import google_auth, payload, timeutil
+from shared.quota import DailyCounter
+
+from . import config, db, geo
+from .auth import app_pass, error, is_admin, member_required, rejections, secret
+from .state import family
+
+bp = Blueprint("find_my_family", __name__)
+
+# 一個點約 100 bytes;500 個點加上外層,64 KB 足夠。
+LOCATIONS_MAX_BYTES = 64 * 1024
+SMALL_MAX_BYTES = 4 * 1024
+# 裝置時間比伺服器快一點是正常的(時鐘誤差),超過這麼多就當作時間錯了。
+FUTURE_TOLERANCE = timedelta(minutes=5)
+MAX_ACCURACY_M = 5000
+# 速度檢查只看這麼短的間隔:間隔很長時,中間可能是沒網路、關機,算出來的速度沒有意義。
+SPEED_CHECK_WINDOW = timedelta(minutes=10)
+DEFAULT_COLOR = "#e4572e"
+
+login_attempts = DailyCounter(lambda: config.get().login_attempts_per_day)
+
+
+def ms(dt: datetime | None) -> int | None:
+    return int(dt.timestamp() * 1000) if dt else None
+
+
+def from_ms(value) -> datetime | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    try:
+        return datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def public_member(m: dict) -> dict:
+    return {"id": m["id"], "display_name": m["display_name"], "color": m["color"]}
+
+
+# ── 登入:Google ID Token 換通行證 ──────────────────────────────
+
+@bp.post("/api/v1/session")
+def session():
+    """App 或網頁登入時呼叫一次。驗證 Google ID Token,是名單上的家人才發通行證。
+
+    第一次登入時把 Google 帳號編號綁到這個 email 上,之後只認這個編號:email 換了主人,
+    新主人也登不進來。登入結果記在 login_attempts(只記時間、email 與結果,不記 IP)。
+    """
+    if not secret():
+        return error(503, "not_configured", "後端還沒設定 SESSION_SECRET")
+    claims = google_auth.verify(google_auth.extract_bearer_token(request), config.get().google_client_id)
+    if claims is None:
+        # 沒有可信的身分就不寫資料庫:否則任何人都能一直叫醒資料庫、塞滿紀錄。
+        rejections.note("無效憑證")
+        return error(401, "invalid_token", "Google 登入憑證無效或已過期")
+    email, sub = claims["email"], claims["sub"]
+    if not login_attempts.try_take(sub):
+        rejections.note("登入太頻繁")
+        return error(429, "too_many_requests", "今天嘗試登入太多次,請明天再試")
+
+    first_admin = config.get().first_admin_email
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            member = db.user_by_email(cur, email)
+            if member is None and first_admin and email == first_admin:
+                cur.execute(
+                    "INSERT INTO users (email, display_name, color, is_admin) VALUES (%s, %s, %s, true)"
+                    " ON CONFLICT (email) DO NOTHING",
+                    (email, email.split("@")[0][:20], DEFAULT_COLOR))
+                member = db.user_by_email(cur, email)
+            if member is None:
+                result = "not_member"
+            elif member["status"] != "active":
+                result = "removed"
+            elif member["google_sub"] is None:
+                cur.execute("SELECT 1 FROM users WHERE google_sub = %s", (sub,))
+                if cur.fetchone():
+                    result = "account_mismatch"
+                else:
+                    cur.execute("UPDATE users SET google_sub = %s WHERE id = %s", (sub, member["id"]))
+                    result = "ok"
+            elif member["google_sub"] != sub:
+                result = "account_mismatch"
+            else:
+                result = "ok"
+            db.record_login(cur, email, result)
+
+    if result == "not_member":
+        return error(403, "not_member", "這個帳號不在家人名單上,請管理員把你加進來")
+    if result == "removed":
+        return error(403, "removed", "這個帳號已經被移出家人名單")
+    if result == "account_mismatch":
+        return error(403, "account_mismatch", "這個 email 已經綁定另一個 Google 帳號")
+    family.reload()
+    member = family.member_by_sub(sub)
+    token, exp = app_pass.issue(secret(), sub, email)
+    return jsonify({"token": token, "expires_at_ms": exp * 1000,
+                    "member": {**public_member(member), "email": member["email"], "is_admin": is_admin(member)}})
+
+
+@bp.get("/api/v1/me")
+@member_required()
+def me():
+    """開 App、開網頁時呼叫:確認還在名單上,順便拿到是不是管理員。通行證用了 30 天以上就換一張新的。"""
+    m = g.member
+    body = {"member": {**public_member(m), "email": m["email"], "is_admin": is_admin(m)},
+            "config": config.get().public()}
+    if g.renew:
+        token, exp = app_pass.issue(secret(), m["google_sub"], m["email"])
+        body["renewed"] = {"token": token, "expires_at_ms": exp * 1000}
+    return jsonify(body)
+
+
+@bp.get("/api/v1/config")
+def public_config():
+    """回報規則。不需要登入、不碰資料庫。"""
+    return jsonify(config.get().public())
+
+
+# ── 回報 ─────────────────────────────────────────────────────
+
+def _source(body) -> str | None:
+    source = body.get("source") if isinstance(body, dict) else None
+    return source if source in db.SOURCES else None
+
+
+def _parse_point(raw) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    lat, lng, acc = raw.get("lat"), raw.get("lng"), raw.get("accuracy_m")
+    for v in (lat, lng):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            return None
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        return None
+    if acc is not None:
+        if isinstance(acc, bool) or not isinstance(acc, (int, float)) or not math.isfinite(acc):
+            return None
+        if acc < 0 or acc > MAX_ACCURACY_M:
+            return None
+    recorded_at = from_ms(raw.get("recorded_at_ms"))
+    if recorded_at is None:
+        return None
+    return {"lat": float(lat), "lng": float(lng), "accuracy_m": None if acc is None else float(acc),
+            "recorded_at": recorded_at}
+
+
+@bp.post("/api/v1/locations")
+@member_required()
+def upload_locations():
+    """送一個或多個位置點(離線時累積的點一起補送)。
+
+    請求:{"source": "android"|"ios"|"web", "points": [{"lat", "lng", "accuracy_m"?, "recorded_at_ms"}]}
+    回應:stored(新寫入幾個)、duplicate(重送的)、ignored(網頁的點因手機最近有回報而不採用)、
+    rejected(格式錯、時間錯、速度不合理、超過 24 小時)。
+
+    同一個點重送不會重複(資料表的唯一鍵),所以 App 沒收到回應時可以放心再送一次。
+    """
+    cfg = config.get()
+    body = payload.read_json(request, LOCATIONS_MAX_BYTES)
+    source = _source(body)
+    raw_points = body.get("points") if isinstance(body, dict) else None
+    if source is None or not isinstance(raw_points, list) or not raw_points:
+        return error(400, "bad_request", "格式不正確")
+    if len(raw_points) > cfg.max_points_per_upload:
+        return error(413, "too_many_points", f"一次最多送 {cfg.max_points_per_upload} 個點")
+
+    m = g.member
+    now = timeutil.now()
+    if source == "web":
+        last_app = family.last_app_at(m["id"])
+        if last_app and now - last_app < timedelta(minutes=cfg.web_ignore_minutes):
+            family.seen(m["id"], source, now)
+            return jsonify({"stored": 0, "duplicate": 0, "ignored": len(raw_points), "rejected": 0})
+
+    cutoff = now - timedelta(hours=cfg.trail_hours)
+    rejected = 0
+    parsed = []
+    for raw in raw_points:
+        p = _parse_point(raw)
+        if p is None or p["recorded_at"] > now + FUTURE_TOLERANCE or p["recorded_at"] < cutoff:
+            rejected += 1
+            continue
+        p["source"] = source
+        parsed.append(p)
+    parsed.sort(key=lambda p: p["recorded_at"])
+
+    accepted = []
+    previous = family.last_point(m["id"])
+    for p in parsed:
+        if previous is not None and p["recorded_at"] > previous["recorded_at"]:
+            gap = p["recorded_at"] - previous["recorded_at"]
+            if gap <= SPEED_CHECK_WINDOW:
+                speed = geo.distance_m(previous["lat"], previous["lng"], p["lat"], p["lng"]) / gap.total_seconds()
+                if speed > cfg.max_speed_mps:
+                    rejected += 1
+                    continue
+        accepted.append(p)
+        if previous is None or p["recorded_at"] > previous["recorded_at"]:
+            previous = p
+
+    stored = []
+    if accepted:
+        with db.connection() as conn:
+            with conn.cursor() as cur:
+                stored = db.insert_points(cur, m["id"], accepted)
+                db.prune_active_points(cur, cutoff)
+        family.add_points(m["id"], stored)
+    family.seen(m["id"], source, now)
+    return jsonify({"stored": len(stored), "duplicate": len(accepted) - len(stored), "ignored": 0,
+                    "rejected": rejected})
+
+
+@bp.post("/api/v1/heartbeat")
+@member_required()
+def heartbeat():
+    """靜止時每 heartbeat_minutes 分鐘一次:只更新記憶體裡的最後連線時間,不碰資料庫。"""
+    body = payload.read_json(request, SMALL_MAX_BYTES)
+    source = _source(body)
+    if source is None:
+        return error(400, "bad_request", "格式不正確")
+    family.seen(g.member["id"], source, timeutil.now())
+    return jsonify({"ok": True})
+
+
+# ── 地圖與軌跡 ────────────────────────────────────────────────
+
+def _point_out(p: dict) -> dict:
+    return {"lat": p["lat"], "lng": p["lng"], "accuracy_m": p["accuracy_m"],
+            "recorded_at_ms": ms(p["recorded_at"]), "source": p["source"]}
+
+
+@bp.get("/api/v1/family")
+@member_required()
+def family_map():
+    """全家目前的狀態:最後位置、最後連線、在這裡待了多久、24 小時移動距離、是否失去聯絡。只讀記憶體。"""
+    cfg = config.get()
+    now = timeutil.now()
+    out = []
+    for m in sorted(family.active_members(), key=lambda x: x["id"]):
+        pts = family.points(m["id"])
+        last_seen = family.last_seen(m["id"])
+        online = last_seen is not None and now - last_seen <= timedelta(minutes=cfg.offline_after_minutes)
+        out.append({
+            **public_member(m),
+            "is_me": m["id"] == g.member["id"],
+            "status": "online" if online else "lost",
+            "last_seen_ms": ms(last_seen),
+            "location": _point_out(pts[-1]) if pts else None,
+            "stay_since_ms": ms(geo.stay_since(pts, cfg.stay_radius_m)),
+            "distance_24h_m": round(geo.total_distance_m(pts)),
+        })
+    return jsonify({"now_ms": ms(now), "members": out})
+
+
+@bp.get("/api/v1/trail/<int:member_id>")
+@member_required()
+def trail(member_id: int):
+    """一位家人 24 小時內的點與停留點。只讀記憶體。"""
+    cfg = config.get()
+    target = family.members.get(member_id)
+    if target is None or target["status"] != "active":
+        return error(404, "not_found", "找不到這位家人")
+    now = timeutil.now()
+    pts = family.points(member_id)
+    last_seen = family.last_seen(member_id)
+    online = last_seen is not None and now - last_seen <= timedelta(minutes=cfg.offline_after_minutes)
+    stays = geo.stays(pts, radius_m=cfg.stay_radius_m, min_minutes=cfg.stay_minutes, now=now, ongoing=online)
+    return jsonify({
+        "member": public_member(target),
+        "now_ms": ms(now),
+        "from_ms": ms(now - timedelta(hours=cfg.trail_hours)),
+        "points": [_point_out(p) for p in pts],
+        "stays": [{"lat": s["lat"], "lng": s["lng"], "start_ms": ms(s["start"]), "end_ms": ms(s["end"]),
+                   "minutes": s["minutes"], "ongoing": s["ongoing"]} for s in stays],
+        "distance_m": round(geo.total_distance_m(pts)),
+    })
