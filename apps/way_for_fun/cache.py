@@ -249,15 +249,6 @@ def status() -> dict:
             "imports": dict(snap["imports"])}
 
 
-def is_holiday(snapshot: dict, day: date) -> bool | None:
-    """那天是不是放假日（含週末，扣掉補班日）。
-
-    辦公日曆表列了整年的每一天，所以查不到就是那一年還沒匯入（或不在快取的日期範圍），回 None。
-    """
-    entry = snapshot["holidays"].get(day)
-    return entry[0] if entry is not None else None
-
-
 def is_public_holiday(snapshot: dict, day: date) -> bool | None:
     """政府公告的放假日（國定假日、補假、調整放假）。「國定假日休館」看的是這個。
 

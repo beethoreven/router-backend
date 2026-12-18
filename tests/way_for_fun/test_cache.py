@@ -163,17 +163,6 @@ def test_the_same_place_from_two_sources_is_kept_once():
     assert by_id[7].also == () and by_id[8].also == ()
 
 
-def test_is_holiday_uses_the_office_calendar_and_knows_what_it_does_not_know():
-    from apps.way_for_fun.cache import is_holiday
-
-    makeup_saturday = date(2026, 2, 7)
-    lunar_new_year = date(2026, 2, 17)
-    snap = _fake_snapshot(holidays={makeup_saturday: (False, "補行上班"), lunar_new_year: (True, "春節")})
-    assert is_holiday(snap, makeup_saturday) is False
-    assert is_holiday(snap, lunar_new_year) is True
-    assert is_holiday(snap, date(2027, 3, 1)) is None       # 那一年的日曆還沒匯入
-
-
 def test_meta_shows_import_times(db_client, db_env):
     import psycopg
 
