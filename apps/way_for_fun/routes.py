@@ -8,16 +8,19 @@
     POST /api/geo/resolve        選好的地址 → 座標
 
 錯誤一律回 {"error": 給人看的訊息, "code": 代碼}：bad_request、not_configured、quota_exceeded、
-rate_limited、google_unavailable、data_unavailable、busy（同時在排的行程太多）。
+rate_limited、google_unavailable、data_unavailable、busy（同時在排的行程或在等 Google 的請求太多）。
 
 防濫用（沒有登入；細節見 ip_limit.py）：每支會花 Google 額度的端點依序檢查
   1. 每個 IP 的每分鐘上限（不管輸入對不對都算）。一直超過的封鎖 10 分鐘。
   2. 輸入檢查。不對的回 400，不扣下面任何一種次數。
-  3. 全站共用的每分鐘上限（保護 router 共用的 16 條執行緒）。
-  4. 每個 IP 每天的份額：一個人最多用掉全站每日上限的一部分，不能讓其他人整天都用不了。
-  5. 全站共用的每日上限（DailyCounter，台北時間午夜歸零）。
-出錯時，只有這次請求還沒讓 Google 計費（Deadline.billed == 0）才把每日的次數還回去；已經花了錢的不還，
-不然一個會出錯的請求可以無限次花 Google 的錢。
+  3. 這個 IP 今天的份額還有沒有（只看不扣）。用完的不能再占全站的每分鐘名額。
+  4. 全站共用的每分鐘上限（保護 router 共用的 16 條執行緒）。
+     ★ 每個 IP 的每分鐘上限一定要比全站的低（測試會擋），不然一個人就能占滿全站的名額。
+  5. 每個 IP 每天的份額：一個人最多用掉全站每日上限的一部分，不能讓其他人整天都用不了。
+  6. 全站共用的每日上限（DailyCounter，台北時間午夜歸零）。
+另外，同時在等 Google 的請求有上限（google_slots、plan_slots），way-for-fun 不會佔滿 router 共用的執行緒。
+出錯時，只有這次請求確定沒讓 Google 計費（Deadline.close()）才把每日的次數還回去；已經花了錢的不還，
+不然一個會出錯的請求可以無限次花 Google 的錢。扣次數之後過了午夜才出錯的也不還（會還到新的一天）。
 ★ 後端不保存任何使用者輸入，log 也不記座標、地址和 IP（IP 只當記憶體裡計數的鍵）。
 """
 
@@ -26,9 +29,10 @@ from __future__ import annotations
 import threading
 from datetime import datetime, timezone
 
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 
 from shared.payload import PayloadError
+from shared import timeutil
 from shared.quota import DailyCounter
 
 from . import age, age_rules, cache, categories, config, db, inputs, ip_limit, modes, recommend, sources
@@ -49,7 +53,7 @@ QUOTAS = {"recommend": recommend_quota, "plan": plan_quota, "autocomplete": auto
 SITE_PER_MINUTE = {"recommend": 6, "plan": 6, "autocomplete": 60, "resolve": 20}
 # 每個 IP 的每分鐘上限（每個請求都算），10 分鐘內超過 3 次就封鎖 10 分鐘。
 # 正常使用：推薦、排行程一分鐘按幾次；輸入地址時前端每停頓一下送一次建議（約一秒一次）。
-IP_PER_MINUTE = {"recommend": 4, "plan": 6, "autocomplete": 40, "resolve": 10}
+IP_PER_MINUTE = {"recommend": 4, "plan": 4, "autocomplete": 40, "resolve": 10}
 # 每個 IP 每天最多用掉全站每日上限的幾分之幾。全站的上限預設 40、40、300、100（config.py），
 # 一個 IP 最多用一半：一個人沒辦法把整天的額度用完；正常一家人一天也用不到這麼多。
 IP_DAILY_SHARE = 0.5
@@ -58,6 +62,12 @@ IP_DAILY_SHARE = 0.5
 # 同時排太多會拖慢其他 App。滿了就請使用者過幾秒再試，不扣任何次數。
 PLAN_AT_ONCE = 2
 plan_slots = threading.BoundedSemaphore(PLAN_AT_ONCE)
+
+# 推薦、地址建議、地址轉座標同時最多幾個在等 Google。Google 變慢時，這些請求會一直佔著 router
+# 共用的 16 條執行緒；加上排行程的 2 個，way-for-fun 最多佔 6 條。滿了等一下，還是滿的就回 busy。
+GOOGLE_AT_ONCE = 4
+GOOGLE_SLOT_WAIT_SECONDS = 2.0
+google_slots = threading.BoundedSemaphore(GOOGLE_AT_ONCE)
 
 site_limiter = ip_limit.Limiter()
 ip_limiter = ip_limit.Limiter()
@@ -91,6 +101,17 @@ def _check_ip(kind: str):
     return None if retry is None else _rate_limited(retry)
 
 
+def _check_ip_daily(kind: str):
+    """第 3 步：這個 IP 今天的份額用完了就先擋下（只看不扣），不讓它再占全站的每分鐘名額。"""
+    if ip_limit.used_daily(ip_limiter, _ip_key(), kind) >= _ip_daily_limit(kind):
+        return _error("你今天的使用次數已經用完，明天再試", "quota_exceeded", 429)
+    return None
+
+
+def _busy():
+    return _error("現在使用的人比較多，請過幾秒再試", "busy", 503)
+
+
 def _check_site(kind: str):
     """第 3 步：全站共用的每分鐘上限。通過回 None。"""
     retry = ip_limit.check(site_limiter, SITE, kind, SITE_PER_MINUTE[kind], block=False)
@@ -102,8 +123,9 @@ def _ip_daily_limit(kind: str) -> int:
 
 
 def _take_daily(kind: str):
-    """第 4、5 步：扣每個 IP 的份額和全站的每日次數。通過回 None。"""
+    """第 5、6 步：扣每個 IP 的份額和全站的每日次數。通過回 None。"""
     key = _ip_key()
+    g.way_for_fun_quota_day = timeutil.taipei_today()
     if not ip_limit.take_daily(ip_limiter, key, kind, _ip_daily_limit(kind)):
         return _error("你今天的使用次數已經用完，明天再試", "quota_exceeded", 429)
     if not QUOTAS[kind].try_take(SITE):
@@ -113,8 +135,9 @@ def _take_daily(kind: str):
 
 
 def _give_back(kind: str, deadline: Deadline) -> None:
-    """出錯時：Google 還沒計費才把每日的次數還回去。"""
-    if deadline.billed == 0:
+    """出錯時：Google 確定沒計費，而且還是扣次數的同一天，才把每日的次數還回去。"""
+    unbilled = deadline.close()
+    if unbilled and getattr(g, "way_for_fun_quota_day", None) == timeutil.taipei_today():
         QUOTAS[kind].give_back(SITE)
         ip_limit.give_back_daily(ip_limiter, _ip_key(), kind)
 
@@ -159,22 +182,31 @@ def register(app: Flask) -> None:
         lat, lng = inputs.point(data)
         req = recommend.Request(months=inputs.months(data), lat=lat, lng=lng, modes=inputs.travel_modes(data),
                                 day=inputs.trip_day(data))
+        if refused := _check_ip_daily("recommend"):
+            return refused
         if limited := _check_site("recommend"):
             return limited
         snap = cache.public.ensure_loaded()
         if snap is None:
             return _error("地點資料還在載入，請過一分鐘再試", "data_unavailable", 503)
-        if refused := _take_daily("recommend"):
-            return refused
-        deadline = Deadline(config.get().request_deadline_seconds)
+        if not google_slots.acquire(timeout=GOOGLE_SLOT_WAIT_SECONDS):
+            return _busy()
         try:
-            return jsonify(recommend.recommend(snap, req, deadline=deadline))
-        except GoogleError:
-            _give_back("recommend", deadline)
-            return _google_unavailable()
-        except Exception:
-            _give_back("recommend", deadline)
-            raise
+            if refused := _take_daily("recommend"):
+                return refused
+            deadline = Deadline(config.get().request_deadline_seconds)
+            try:
+                return jsonify(recommend.recommend(snap, req, deadline=deadline))
+            except GoogleError:
+                _give_back("recommend", deadline)
+                return _google_unavailable()
+            except Exception:
+                _give_back("recommend", deadline)
+                raise
+            finally:
+                deadline.close()
+        finally:
+            google_slots.release()
 
     @app.post("/api/plan")
     def plan_day():
@@ -188,6 +220,8 @@ def register(app: Flask) -> None:
             months=months, lat=lat, lng=lng, modes=inputs.travel_modes(data), day=inputs.trip_day(data),
             stops=stop_requests, routine=routine_mod.parse(data.get("routine"), months),
             pin=planner.parse_pin(data.get("pin"), [r.key for r in stop_requests]))
+        if refused := _check_ip_daily("plan"):
+            return refused
         if limited := _check_site("plan"):
             return limited
         snap = cache.public.ensure_loaded()
@@ -207,6 +241,8 @@ def register(app: Flask) -> None:
             except Exception:
                 _give_back("plan", deadline)
                 raise
+            finally:
+                deadline.close()
         finally:
             plan_slots.release()
 
@@ -217,16 +253,28 @@ def register(app: Flask) -> None:
         data = inputs.body(request, max_bytes=1024)
         text = inputs.search_text(data)
         token = inputs.session_token(data, required=True)
+        if refused := _check_ip_daily("autocomplete"):
+            return refused
         if limited := _check_site("autocomplete"):
             return limited
-        if refused := _take_daily("autocomplete"):
-            return refused
-        deadline = Deadline(config.get().google_timeout_seconds)
+        if not google_slots.acquire(timeout=GOOGLE_SLOT_WAIT_SECONDS):
+            return _busy()
         try:
-            suggestions = gplaces.autocomplete(text, token, deadline=deadline)
-        except GoogleError:
-            _give_back("autocomplete", deadline)
-            return _google_unavailable()
+            if refused := _take_daily("autocomplete"):
+                return refused
+            deadline = Deadline(config.get().google_timeout_seconds)
+            try:
+                suggestions = gplaces.autocomplete(text, token, deadline=deadline)
+            except GoogleError:
+                _give_back("autocomplete", deadline)
+                return _google_unavailable()
+            except Exception:
+                _give_back("autocomplete", deadline)
+                raise
+            finally:
+                deadline.close()
+        finally:
+            google_slots.release()
         return jsonify({"suggestions": suggestions, "attribution": sources.GOOGLE})
 
     @app.post("/api/geo/resolve")
@@ -236,18 +284,30 @@ def register(app: Flask) -> None:
         data = inputs.body(request, max_bytes=1024)
         place_id = inputs.place_id(data)
         token = inputs.session_token(data, required=False)
+        if refused := _check_ip_daily("resolve"):
+            return refused
         if limited := _check_site("resolve"):
             return limited
-        if refused := _take_daily("resolve"):
-            return refused
-        deadline = Deadline(config.get().google_timeout_seconds)
+        if not google_slots.acquire(timeout=GOOGLE_SLOT_WAIT_SECONDS):
+            return _busy()
         try:
-            found = gplaces.resolve(place_id, token, deadline=deadline)
-        except GoogleError as exc:
-            _give_back("resolve", deadline)
-            if exc.kind == "http" and exc.status in (400, 404):
-                raise PayloadError("找不到這個地點") from None
-            return _google_unavailable()
+            if refused := _take_daily("resolve"):
+                return refused
+            deadline = Deadline(config.get().google_timeout_seconds)
+            try:
+                found = gplaces.resolve(place_id, token, deadline=deadline)
+            except GoogleError as exc:
+                _give_back("resolve", deadline)
+                if exc.kind == "http" and exc.status in (400, 404):
+                    raise PayloadError("找不到這個地點") from None
+                return _google_unavailable()
+            except Exception:
+                _give_back("resolve", deadline)
+                raise
+            finally:
+                deadline.close()
+        finally:
+            google_slots.release()
         if found is None:
             raise PayloadError("這個地點不在台灣")
         return jsonify(found)

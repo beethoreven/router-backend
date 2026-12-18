@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -452,6 +453,18 @@ def _wait(client, batch_id: str, *, wait_minutes: float, poll_seconds: float, ou
         time.sleep(poll_seconds)
 
 
+NAME_SHOWN_CHARS = 30
+
+
+def _display_name(name: str) -> str:
+    """印在報表上的地點名稱。★ 名稱來自開放資料，誰都能寫進去；報表會被人和 agent 讀到，所以拿掉
+    控制、格式和私用區字元（改游標、隱藏文字用的），並截短，讓藏在名稱裡的長篇指令印不出來。"""
+    cleaned = "".join(" " if ch.isspace() else ch for ch in name
+                      if ch.isspace() or unicodedata.category(ch)[0] != "C")
+    cleaned = " ".join(cleaned.split())
+    return cleaned if len(cleaned) <= NAME_SHOWN_CHARS else cleaned[:NAME_SHOWN_CHARS] + "…"
+
+
 def _labels(cand: Candidate, verified: dict) -> str:
     parts = [cand.category + (f" → {verified['category']}" if verified.get("category") not in (None, cand.category)
                               else "")]
@@ -485,7 +498,7 @@ def report(stats: Stats, out) -> None:
         f"輸出 {t['output']:,} token，約 US${stats.cost_usd:.4f}（Batch 價格估計，以帳單為準）")
     if 0 < len(stats.rows) <= 100:
         for cand, verified in stats.rows:
-            out(f"  {cand.id} {cand.name}：{_labels(cand, verified)}")
+            out(f"  {cand.id} {_display_name(cand.name)}：{_labels(cand, verified)}")
 
 
 # ---------------------------------------------------------------- 進入點
