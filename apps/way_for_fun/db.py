@@ -6,6 +6,7 @@
                             有沒有變。verified 是引文驗證過後真正採用的值。
     holidays                行政院人事行政總處的辦公日曆表：哪天放假、哪天補班。
     import_runs             每次匯入的紀錄（筆數、狀態、例外型別，以及下次比對用的 Last-Modified）。
+    google_usage            每個月每個 Google 計費項目用了多少（google_budget.py；正式環境唯一會寫的表）。
 
 ★ 不存 Google 的任何內容（名稱、地址、營業時間、路線時間）：Google 條款只允許永久存 place_id，
   而這一版連 place_id 都不需要存（比對在請求當下做）。
@@ -77,6 +78,14 @@ CREATE TABLE IF NOT EXISTS import_runs (
 );
 
 CREATE INDEX IF NOT EXISTS import_runs_source_idx ON import_runs (source, started_at DESC);
+
+-- 每個月每個計費項目用了多少 Google 額度（google_budget.py）。只存數字，不存任何 Google 的內容。
+CREATE TABLE IF NOT EXISTS google_usage (
+    month  date NOT NULL,
+    sku    text NOT NULL,
+    units  integer NOT NULL DEFAULT 0,
+    PRIMARY KEY (month, sku)
+);
 
 -- status 只能是這幾種（classify 的找回流程、last_ok_detail 都靠它）。NOT VALID：只檢查之後寫入的列，
 -- 已經在資料庫裡的舊列不檢查，加上這條限制不會因為舊資料而讓程序起不來。

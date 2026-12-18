@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from .. import config
+from .. import config, google_budget
 
 log = logging.getLogger(__name__)
 
@@ -35,7 +35,7 @@ REGION = "tw"
 
 
 class GoogleError(Exception):
-    """kind：timeout / network / http / bad_response / deadline。"""
+    """kind：timeout / network / http / bad_response / deadline / monthly_limit（google_budget.py）。"""
 
     def __init__(self, kind: str, status: int | None = None, google_status: str = ""):
         super().__init__(" ".join(str(x) for x in (kind, status, google_status) if x))
@@ -113,6 +113,28 @@ def _api_name(url: str) -> str:
     return path.rsplit("/", 1)[-1] if ":" in path else "places/{id}"
 
 
+def billing_unit(url: str, field_mask: str, body: dict | None) -> tuple[str | None, int]:
+    """這個呼叫算哪個計費項目、幾個單位（google_budget.py）。不計費的回 (None, 0)。
+    ★ 新增或改了呼叫（網址、field mask、routingPreference）要一起改這裡，測試會檢查每個呼叫都有對應。"""
+    path = urlparse(url).path
+    if path.endswith(":searchNearby"):
+        return "nearby_pro", 1
+    if path.endswith(":searchText"):
+        return (None, 0) if field_mask == "places.id" else ("text_pro", 1)   # IDs Only 免費
+    if path.endswith(":autocomplete"):
+        return "autocomplete", 1
+    if path.endswith(":computeRouteMatrix"):
+        body = body or {}
+        return "matrix_elements", max(1, len(body.get("origins", ())) * len(body.get("destinations", ())))
+    if path.endswith(":computeRoutes"):
+        return ("routes_pro" if (body or {}).get("routingPreference") == "TRAFFIC_AWARE"
+                else "routes_essentials"), 1
+    if path.startswith("/v1/places/"):
+        hours = "OpeningHours" in field_mask
+        return ("details_enterprise" if hours else "details_essentials"), 1
+    raise ValueError(f"unknown Google API: {path}")
+
+
 def call(method: str, url: str, *, field_mask: str, deadline: Deadline, body: dict | None = None,
          params: dict | None = None):
     remaining = deadline.remaining()
@@ -122,7 +144,19 @@ def call(method: str, url: str, *, field_mask: str, deadline: Deadline, body: di
     headers = {"X-Goog-Api-Key": cfg.google_maps_api_key, "X-Goog-FieldMask": field_mask}
     if body is not None:
         headers["Content-Type"] = "application/json"
-    deadline.start_call()
+    sku, units = billing_unit(url, field_mask, body)
+    month = None
+    if sku is not None:
+        try:
+            month = google_budget.budget.reserve(sku, units)
+        except google_budget.MonthlyLimit:
+            raise GoogleError("monthly_limit") from None
+    try:
+        deadline.start_call()
+    except GoogleError:
+        if sku is not None:
+            google_budget.budget.settle(month, sku, units, billed=False)
+        raise
     status = None
     try:
         status, data = send(method, url, headers=headers, body=body, params=params,
@@ -135,6 +169,8 @@ def call(method: str, url: str, *, field_mask: str, deadline: Deadline, body: di
         raise GoogleError("network") from None
     finally:
         deadline.end_call(billed=status == 200)
+        if sku is not None:
+            google_budget.budget.settle(month, sku, units, billed=status == 200)
     if status != 200:
         google_status = ""
         if isinstance(data, dict) and isinstance(data.get("error"), dict):
