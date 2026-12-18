@@ -48,12 +48,16 @@ class Deadline:
     """一個請求的所有 Google 呼叫共用的時限，也記下這個請求已經有幾個呼叫被 Google 計費。
 
     billed：Google 回了 200 的呼叫數（失敗的呼叫不計費）。routes.py 用它決定出錯時要不要把每日額度
-    還回去：已經花了 Google 的錢就不還，不然出錯的請求可以無限次花錢。"""
+    還回去：已經花了 Google 的錢就不還，不然出錯的請求可以無限次花錢。
+    ★ 請求結束（回應或出錯）時一定要 close()：時間到只是不等了，排在共用執行緒池裡、還沒開始的呼叫
+      仍會被執行。close() 之後 call() 一律不送；close() 當下還在路上的呼叫算「可能已計費」，不還額度。"""
 
     def __init__(self, seconds: float):
         self._end = time.monotonic() + seconds
         self._lock = threading.Lock()
         self.billed = 0
+        self._in_flight = 0
+        self._closed = False
 
     def remaining(self) -> float:
         return self._end - time.monotonic()
@@ -61,6 +65,25 @@ class Deadline:
     def count_billed(self) -> None:
         with self._lock:
             self.billed += 1
+
+    def start_call(self) -> None:
+        """送出前登記。請求已經結束就丟 GoogleError("deadline")，不送。"""
+        with self._lock:
+            if self._closed:
+                raise GoogleError("deadline")
+            self._in_flight += 1
+
+    def end_call(self, *, billed: bool) -> None:
+        with self._lock:
+            self._in_flight -= 1
+            if billed:
+                self.billed += 1
+
+    def close(self) -> bool:
+        """請求結束：之後不再送任何呼叫。回傳「確定沒有讓 Google 計費」（可以還額度）。"""
+        with self._lock:
+            self._closed = True
+            return self.billed == 0 and self._in_flight == 0
 
 
 _local = threading.local()
@@ -99,6 +122,8 @@ def call(method: str, url: str, *, field_mask: str, deadline: Deadline, body: di
     headers = {"X-Goog-Api-Key": cfg.google_maps_api_key, "X-Goog-FieldMask": field_mask}
     if body is not None:
         headers["Content-Type"] = "application/json"
+    deadline.start_call()
+    status = None
     try:
         status, data = send(method, url, headers=headers, body=body, params=params,
                             timeout=min(float(cfg.google_timeout_seconds), remaining))
@@ -108,13 +133,14 @@ def call(method: str, url: str, *, field_mask: str, deadline: Deadline, body: di
     except requests.RequestException as exc:
         log.warning("[way-for-fun] Google %s failed: %s", _api_name(url), type(exc).__name__)
         raise GoogleError("network") from None
+    finally:
+        deadline.end_call(billed=status == 200)
     if status != 200:
         google_status = ""
         if isinstance(data, dict) and isinstance(data.get("error"), dict):
             google_status = str(data["error"].get("status", ""))[:40]
         log.warning("[way-for-fun] Google %s answered %s %s", _api_name(url), status, google_status)
         raise GoogleError("http", status, google_status)
-    deadline.count_billed()
     if data is None:
         raise GoogleError("bad_response")
     return data
@@ -157,6 +183,8 @@ def parallel(calls: list[Callable[[], T]], deadline: Deadline, *, at_most: int |
         try:
             results.append(future.result(timeout=max(0.0, deadline.remaining())))
         except FuturesTimeout:
+            # 時間到：還在排隊的取消掉，不要在沒人要結果時才送出（會計費，也佔住共用的執行緒）。
+            future.cancel()
             results.append(GoogleError("deadline"))
         except GoogleError as exc:
             results.append(exc)

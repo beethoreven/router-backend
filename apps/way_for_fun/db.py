@@ -77,6 +77,16 @@ CREATE TABLE IF NOT EXISTS import_runs (
 );
 
 CREATE INDEX IF NOT EXISTS import_runs_source_idx ON import_runs (source, started_at DESC);
+
+-- status 只能是這幾種（classify 的找回流程、last_ok_detail 都靠它）。NOT VALID：只檢查之後寫入的列，
+-- 已經在資料庫裡的舊列不檢查，加上這條限制不會因為舊資料而讓程序起不來。
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'import_runs_status_check') THEN
+        ALTER TABLE import_runs ADD CONSTRAINT import_runs_status_check
+            CHECK (status IN ('running', 'ok', 'unchanged', 'failed')) NOT VALID;
+    END IF;
+END $$;
 """
 
 

@@ -13,11 +13,19 @@
 
 Render 前面有兩層代理：Cloudflare 與 Render 自己的負載平衡（10.x）。它們會把**使用者自己送來的
 X-Forwarded-For 原封不動留在最前面**，再接上真正的來源 IP。所以第一段是使用者愛寫什麼就寫什麼，
-拿它來限流的話，攻擊者每次換一個假 IP 就繞過了。正確的讀法是從右邊往左，跳過 Cloudflare 與私有
-網段的位址，遇到的第一個就是真正的使用者（client_ip）。
+拿它來限流的話，攻擊者每次換一個假 IP 就繞過了。實際收到的長這樣：
+
+    <使用者自己寫的…>, <真正的來源>, <Cloudflare 連到 Render 的位址>, <Render 負載平衡 10.x>
+
+正確的讀法是從右邊往左：先跳過私有網段，再跳過**最多一個** Cloudflare 位址（連到 Render 的那一跳），
+接下來那一段就是真正的來源（client_ip）。
+★ 只能跳過一個 Cloudflare 位址：從 Cloudflare Workers 送來的請求，真正的來源本身就是 Cloudflare 的
+  位址。要是把 Cloudflare 的位址全部跳過，就會讀到攻擊者自己寫的那一段，每次換一個假 IP 就繞過限流。
+  照現在的讀法，所有從 Workers 來的請求擠在同一個來源下一起被限流。
 
 ★ 要是哪天 Cloudflare 多了新的網段而這裡沒更新，錯的方向是「把 Cloudflare 的位址當成使用者」：
   很多人會擠在同一個 IP 下一起被限流（看得見的 429），而不是讓攻擊者繞過。
+★ 要是哪天 Render 改了代理的層數，要照實際收到的標頭改這裡和 test_api 的 _xff。
   網段清單來自 https://www.cloudflare.com/ips/。
 
 ## IPv6 以 /64 為單位計算
@@ -91,16 +99,28 @@ def _is_proxy(value: str) -> bool:
     return any(addr in net for net in _PROXY_NETS)
 
 
+def _is_private(value: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return addr.is_private or addr.is_loopback or addr.is_link_local
+
+
 def client_ip(request) -> str:
     """拿來限流的來源 IP。規則見檔案開頭。"""
     header = request.headers.get("X-Forwarded-For") or ""
     parts = [p.strip() for p in header.split(",") if p.strip()]
-    for candidate in reversed(parts):
-        if not _is_proxy(candidate):
-            return candidate[:64]
-    # 整串都是代理（或根本沒帶）。★ 不能退回第一段：那一段是使用者自己寫的。取最右邊那段，
-    # 頂多是很多人擠在同一個 IP 下一起被限流，不會被偽造。沒帶標頭（本機、測試）就用連線的來源位址。
-    return (parts[-1] if parts else (request.remote_addr or "unknown"))[:64]
+    if not parts:
+        # 沒帶標頭（本機、測試）就用連線的來源位址。
+        return (request.remote_addr or "unknown")[:64]
+    i = len(parts) - 1
+    while i > 0 and _is_private(parts[i]):
+        i -= 1
+    if i > 0 and _is_proxy(parts[i]):
+        i -= 1   # Cloudflare 連到 Render 的那一跳；只跳這一個
+    # ★ 不會讀到比這更左邊的段落：那些是使用者自己寫的。
+    return parts[i][:64]
 
 
 def limit_key(ip: str) -> str:
@@ -128,6 +148,16 @@ def _trim(state: Limiter, now: float) -> None:
             state.strikes.clear()
     if len(state.daily) > MAX_TRACKED_KEYS:
         state.daily.clear()
+    if len(state.blocked_until) > MAX_TRACKED_KEYS:
+        for k in [k for k, until in state.blocked_until.items() if until <= now]:
+            del state.blocked_until[k]
+        if len(state.blocked_until) > MAX_TRACKED_KEYS:
+            state.blocked_until.clear()
+    if len(state.strikes) > MAX_TRACKED_KEYS:
+        for k in [k for k, dq in state.strikes.items() if not dq or now - dq[-1] > STRIKE_WINDOW_SECONDS]:
+            del state.strikes[k]
+        if len(state.strikes) > MAX_TRACKED_KEYS:
+            state.strikes.clear()
 
 
 def check(state: Limiter, key: str, kind: str, per_minute: int, *, block: bool = True) -> int | None:
