@@ -6,10 +6,14 @@ The point is that a hot path (the daily check) never touches the database, so Ne
   loading from the database; nothing edits it in place. An admin write goes to the database first and
   calls reload() after it succeeds.
 - **Rebuilt after a restart.** start_background_loader() is meant for a before_request hook: the first
-  request starts a thread that loads and retries every `retry_seconds` until it succeeds. Never start
-  it at import or in create_app (work started at import has been seen never to run on Render).
+  request starts a thread that loads and retries until it succeeds, waiting `retry_seconds` after the
+  first failure and twice as long after each further one, up to BACKGROUND_RETRY_MAX_SECONDS. Five
+  apps share one process kept awake by pings, so a database that stays unreachable (quota used up,
+  wrong URL) must not be dialled every 30 s until the next deploy. Never start it at import or in
+  create_app (work started at import has been seen never to run on Render).
 - **Before the first load**, ensure_loaded() tries once (at most every REQUEST_RETRY_MIN_SECONDS) and
-  returns None on failure, so the endpoint can answer "try again later".
+  returns None on failure, so the endpoint can answer "try again later". This does not depend on the
+  background thread's backoff, so once the database is back the next real request loads the cache.
 - ★ ensure_loaded() never waits for the load lock: if another request or the
   background thread is already loading, it returns None at once instead of queueing behind a network
   call.
@@ -28,6 +32,7 @@ from typing import Callable
 log = logging.getLogger(__name__)
 
 REQUEST_RETRY_MIN_SECONDS = 5
+BACKGROUND_RETRY_MAX_SECONDS = 30 * 60
 
 
 class SnapshotCache:
@@ -76,14 +81,18 @@ class SnapshotCache:
             self._lock.release()
 
     def _retry_until_loaded(self) -> None:
+        delay = None
         while self._snapshot is None:
             try:
                 self.reload()
                 return
             except Exception as exc:  # noqa: BLE001
+                base = max(1, self._retry_seconds())
+                delay = base if delay is None else delay * 2
+                delay = min(delay, max(base, BACKGROUND_RETRY_MAX_SECONDS))
                 log.warning("[%s] public data cache failed to load, retrying in %s s: %s",
-                            self.app, self._retry_seconds(), type(exc).__name__)
-            time.sleep(self._retry_seconds())
+                            self.app, delay, type(exc).__name__)
+            time.sleep(delay)
 
     def start_background_loader(self) -> None:
         """Call from a before_request hook. Only the first call starts the thread."""
