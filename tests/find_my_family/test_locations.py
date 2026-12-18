@@ -1,0 +1,159 @@
+"""回報位置與心跳、全家地圖、軌跡。"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import psycopg
+import pytest
+
+from tests.find_my_family.conftest import add_member, auth, login, now_ms, point
+
+STEP = 0.001  # 約 111 公尺
+
+
+def _upload(client, headers, points, source="android"):
+    return client.post("/api/v1/locations", headers=headers, json={"source": source, "points": points})
+
+
+def _count(db, member_id=None):
+    with psycopg.connect(db) as conn:
+        if member_id is None:
+            return conn.execute("SELECT count(*) FROM locations").fetchone()[0]
+        return conn.execute("SELECT count(*) FROM locations WHERE user_id = %s", (member_id,)).fetchone()[0]
+
+
+@pytest.fixture
+def no_database(monkeypatch):
+    from apps.find_my_family import db as app_db
+
+    def boom():
+        raise AssertionError("must not touch the database")
+
+    monkeypatch.setattr(app_db, "connection", boom)
+
+
+def test_upload_and_resend_is_idempotent(client, mom, db):
+    member_id, h = mom
+    pts = [point(25.0, 121.5, 10), point(25.0 + STEP, 121.5, 5)]
+    body = _upload(client, h, pts).get_json()
+    assert body == {"stored": 2, "duplicate": 0, "ignored": 0, "rejected": 0}
+    body = _upload(client, h, pts).get_json()
+    assert body["stored"] == 0 and body["duplicate"] == 2
+    assert _count(db, member_id) == 2
+
+
+def test_bad_points_are_rejected(client, mom, db):
+    _, h = mom
+    pts = [
+        {"lat": 91, "lng": 121.5, "recorded_at_ms": now_ms()},
+        {"lat": 25, "lng": "x", "recorded_at_ms": now_ms()},
+        {"lat": 25, "lng": 121.5, "recorded_at_ms": now_ms() + 3_600_000},  # 未來
+        point(25.0, 121.5, minutes_ago=25 * 60),  # 超過 24 小時
+        {"lat": True, "lng": 121.5, "recorded_at_ms": now_ms()},
+        point(25.0, 121.5, accuracy=99999),
+    ]
+    body = _upload(client, h, pts).get_json()
+    assert body["stored"] == 0 and body["rejected"] == 6
+
+
+def test_impossible_speed_is_rejected(client, mom, db):
+    _, h = mom
+    # 一分鐘移動 1 度(約 111 公里):定位錯誤。
+    body = _upload(client, h, [point(25.0, 121.5, 2), point(26.0, 121.5, 1)]).get_json()
+    assert body["stored"] == 1 and body["rejected"] == 1
+
+
+def test_request_shape(client, mom, db):
+    _, h = mom
+    assert client.post("/api/v1/locations", headers=h, json={"points": [point(25, 121)]}).status_code == 400
+    assert client.post("/api/v1/locations", headers=h, json={"source": "android", "points": []}).status_code == 400
+    too_many = [point(25.0, 121.5, i / 100) for i in range(501)]
+    assert _upload(client, h, too_many).status_code == 413
+
+
+def test_web_points_are_ignored_while_the_phone_reports(client, mom, db):
+    member_id, h = mom
+    _upload(client, h, [point(25.0, 121.5, 1)])
+    body = _upload(client, h, [point(25.05, 121.5, 0)], source="web").get_json()
+    assert body["ignored"] == 1 and body["stored"] == 0
+    assert _count(db, member_id) == 1
+
+
+def test_web_points_are_kept_without_a_phone(client, mom, db):
+    member_id, h = mom
+    body = _upload(client, h, [point(25.0, 121.5, 0)], source="web").get_json()
+    assert body["stored"] == 1
+
+
+def test_heartbeat_and_map_do_not_touch_the_database(client, mom, db, no_database):
+    _, h = mom
+    assert client.post("/api/v1/heartbeat", headers=h, json={"source": "android"}).get_json() == {"ok": True}
+    body = client.get("/api/v1/family", headers=h).get_json()
+    me = [m for m in body["members"] if m["is_me"]][0]
+    assert me["status"] == "online" and me["display_name"] == "媽媽" and me["color"] == "#3366cc"
+
+
+def test_family_map(client, admin, mom, db):
+    member_id, h = mom
+    _upload(client, h, [point(25.0, 121.5, 60), point(25.0 + STEP, 121.5, 30), point(25.0 + STEP, 121.5001, 20)])
+    body = client.get("/api/v1/family", headers=h).get_json()
+    mom_row = [m for m in body["members"] if m["id"] == member_id][0]
+    assert mom_row["location"]["lat"] == pytest.approx(25.0 + STEP)
+    assert 100 < mom_row["distance_24h_m"] < 130
+    # 從 30 分鐘前那一點開始待在同一個地方。
+    assert abs(mom_row["stay_since_ms"] - (now_ms() - 30 * 60_000)) < 5000
+    # 管理員還沒回報過任何東西:失去聯絡。
+    admin_row = [m for m in body["members"] if m["id"] != member_id][0]
+    assert admin_row["status"] == "lost" and admin_row["location"] is None
+
+
+def test_trail_and_stays(client, mom, db):
+    member_id, h = mom
+    _upload(client, h, [point(25.0, 121.5, 120), point(25.0 + 3 * STEP, 121.5, 60), point(25.0 + 6 * STEP, 121.5, 55)])
+    body = client.get(f"/api/v1/trail/{member_id}", headers=h).get_json()
+    assert len(body["points"]) == 3
+    assert [s["minutes"] for s in body["stays"]] == [60, 55]
+    assert body["stays"][1]["ongoing"] is True
+    assert client.get("/api/v1/trail/99999", headers=h).status_code == 404
+
+
+def test_every_member_can_see_every_trail(client, admin, mom, db):
+    member_id, _ = mom
+    assert client.get(f"/api/v1/trail/{member_id}", headers=admin).status_code == 200
+
+
+def test_old_points_are_pruned_only_for_active_members(client, admin, mom, db):
+    member_id, h = mom
+    kid_id = add_member(client, admin, "kid@example.com", "小孩")
+    old = datetime.now(timezone.utc) - timedelta(hours=30)
+    with psycopg.connect(db) as conn:
+        for uid in (member_id, kid_id):
+            conn.execute("INSERT INTO locations (user_id, lat, lng, recorded_at, source) VALUES (%s, 25, 121, %s, 'android')",
+                         (uid, old))
+    client.patch(f"/api/v1/admin/members/{kid_id}", headers=admin, json={"status": "removed"})
+    _upload(client, h, [point(25.0, 121.5, 0)])
+    assert _count(db, member_id) == 1, "使用中成員超過 24 小時的點要刪掉"
+    assert _count(db, kid_id) == 1, "移出成員的點要保留"
+
+
+def test_state_is_rebuilt_from_the_database_after_restart(client, mom, db):
+    from apps.find_my_family.state import family
+
+    member_id, h = mom
+    _upload(client, h, [point(25.0, 121.5, 3)])
+    family.reset_for_tests()
+    body = client.get("/api/v1/family", headers=h).get_json()
+    row = [m for m in body["members"] if m["id"] == member_id][0]
+    assert row["location"] is not None and row["status"] == "online"
+
+
+def test_rate_limit(client, mom, db, monkeypatch):
+    from apps.find_my_family import auth, config
+
+    _, h = mom
+    auth.limiter.clear()
+    monkeypatch.setattr(config, "_current", config.FindMyFamilyConfig(
+        **{**config.get().__dict__, "requests_per_minute": 3}))
+    codes = [client.post("/api/v1/heartbeat", headers=h, json={"source": "android"}).status_code for _ in range(4)]
+    assert codes == [200, 200, 200, 429]
