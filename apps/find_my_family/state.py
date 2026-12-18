@@ -9,8 +9,11 @@
   在原地沒動的人會暫時顯示比較舊的時間,等下一次心跳(最多 30 分鐘)就恢復。
 - **權限每次請求都查這裡。** 通行證只證明「是誰」;是不是成員、是不是管理員看這份名單。
   移出名單的人,管理員按下的那一刻起就進不來(reload 在同一個請求裡完成)。
-- **重啟後自動重建。** 第一個請求在背景開一條執行緒載入,失敗就每 cache_retry_seconds 秒重試;
-  還沒載入完成時,請求回 503(暫時無法使用),App 晚點再試。
+- **重啟後自動重建。** 第一個請求在背景開一條執行緒載入。失敗時第一次等 cache_retry_seconds 秒,
+  之後每次加倍,最長 BACKGROUND_RETRY_MAX_SECONDS(30 分鐘):好幾個 App 共用一個行程、保活讓它不休眠,
+  資料庫一直連不上(Neon 額度用完、連線字串錯了)時,不能每 30 秒連一次直到下次部署(同 shared.snapshot_cache)。
+  還沒載入完成時,請求回 503(暫時無法使用),App 晚點再試;請求端的 ensure_loaded 不受退避影響
+  (最多每 5 秒試一次),所以資料庫恢復後下一個請求就會載入,背景執行緒醒來看到已載入就結束。
 - 只能一個 worker(router-backend 的規則),記憶體裡的狀態才會一致。
 """
 
@@ -28,6 +31,7 @@ from . import config, db, versions
 log = logging.getLogger(__name__)
 
 REQUEST_RETRY_MIN_SECONDS = 5
+BACKGROUND_RETRY_MAX_SECONDS = 30 * 60
 
 
 class FamilyState:
@@ -111,6 +115,7 @@ class FamilyState:
         threading.Thread(target=self._retry_until_loaded, name="find-my-family-state", daemon=True).start()
 
     def _retry_until_loaded(self) -> None:
+        delay = max(1, config.get().cache_retry_seconds)
         while not self.loaded:
             with self._load_lock:
                 if self.loaded:
@@ -120,8 +125,9 @@ class FamilyState:
                     return
                 except Exception as exc:  # noqa: BLE001
                     log.warning("[find-my-family] family state failed to load, retrying in %s s: %s",
-                                config.get().cache_retry_seconds, type(exc).__name__)
-            time.sleep(max(1, config.get().cache_retry_seconds))
+                                delay, type(exc).__name__)
+            time.sleep(delay)
+            delay = min(delay * 2, BACKGROUND_RETRY_MAX_SECONDS)
 
     # ── 查詢 ──
 
