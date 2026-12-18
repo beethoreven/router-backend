@@ -8,7 +8,8 @@
     POST /api/geo/resolve        選好的地址 → 座標
 
 錯誤一律回 {"error": 給人看的訊息, "code": 代碼}：bad_request、not_configured、quota_exceeded、
-rate_limited、google_unavailable、data_unavailable、busy（同時在排的行程或在等 Google 的請求太多）。
+rate_limited、google_unavailable、data_unavailable、busy（同時在排的行程或在等 Google 的請求太多）、
+monthly_limit（這個月的 Google 免費額度用完了，google_budget.py）。
 
 防濫用（沒有登入；細節見 ip_limit.py）：每支會花 Google 額度的端點依序檢查
   1. 每個 IP 的每分鐘上限（不管輸入對不對都算）。一直超過的封鎖 10 分鐘。
@@ -18,6 +19,8 @@ rate_limited、google_unavailable、data_unavailable、busy（同時在排的行
      ★ 每個 IP 的每分鐘上限一定要比全站的低（測試會擋），不然一個人就能占滿全站的名額。
   5. 每個 IP 每天的份額：一個人最多用掉全站每日上限的一部分，不能讓其他人整天都用不了。
   6. 全站共用的每日上限（DailyCounter，台北時間午夜歸零）。
+  另外在扣每日次數之前，先確認這個月的 Google 免費額度還夠一個請求（google_budget.py），
+  每個 Google 呼叫送出前也會再預留一次，一個月最多用到免費額度。
 另外，同時在等 Google 的請求有上限（google_slots、plan_slots），way-for-fun 不會佔滿 router 共用的執行緒。
 出錯時，只有這次請求確定沒讓 Google 計費（Deadline.close()）才把每日的次數還回去；已經花了錢的不還，
 不然一個會出錯的請求可以無限次花 Google 的錢。扣次數之後過了午夜才出錯的也不還（會還到新的一天）。
@@ -35,7 +38,7 @@ from shared.payload import PayloadError
 from shared import timeutil
 from shared.quota import DailyCounter
 
-from . import age, age_rules, cache, categories, config, db, inputs, ip_limit, modes, recommend, sources
+from . import age, age_rules, cache, categories, config, db, google_budget, inputs, ip_limit, modes, recommend, sources
 from .planner import plan as planner, routine as routine_mod, stops as stops_mod
 from .google_maps import places as gplaces
 from .google_maps.client import Deadline, GoogleError
@@ -106,6 +109,25 @@ def _check_ip_daily(kind: str):
     if ip_limit.used_daily(ip_limiter, _ip_key(), kind) >= _ip_daily_limit(kind):
         return _error("你今天的使用次數已經用完，明天再試", "quota_exceeded", 429)
     return None
+
+
+def _monthly_limit():
+    return _error("這個月的免費額度已經用完，下個月 1 日恢復", "monthly_limit", 429)
+
+
+def _check_month(kind: str):
+    """這個月的 Google 額度還夠一個這種請求。不夠（或讀不到用了多少）就擋下，不扣任何次數。"""
+    try:
+        google_budget.budget.check(kind)
+    except google_budget.MonthlyLimit as exc:
+        if str(exc) == "unknown":
+            return _error("暫時無法確認本月用量，請稍後再試", "google_unavailable", 503)
+        return _monthly_limit()
+    return None
+
+
+def _after_google() -> None:
+    google_budget.budget.flush_in_background()
 
 
 def _busy():
@@ -192,19 +214,20 @@ def register(app: Flask) -> None:
         if not google_slots.acquire(timeout=GOOGLE_SLOT_WAIT_SECONDS):
             return _busy()
         try:
-            if refused := _take_daily("recommend"):
+            if refused := _check_month("recommend") or _take_daily("recommend"):
                 return refused
             deadline = Deadline(config.get().request_deadline_seconds)
             try:
                 return jsonify(recommend.recommend(snap, req, deadline=deadline))
-            except GoogleError:
+            except GoogleError as exc:
                 _give_back("recommend", deadline)
-                return _google_unavailable()
+                return _monthly_limit() if exc.kind == "monthly_limit" else _google_unavailable()
             except Exception:
                 _give_back("recommend", deadline)
                 raise
             finally:
                 deadline.close()
+                _after_google()
         finally:
             google_slots.release()
 
@@ -230,19 +253,20 @@ def register(app: Flask) -> None:
         if not plan_slots.acquire(blocking=False):
             return _error("現在排行程的人比較多，請過幾秒再試", "busy", 503)
         try:
-            if refused := _take_daily("plan"):
+            if refused := _check_month("plan") or _take_daily("plan"):
                 return refused
             deadline = Deadline(config.get().request_deadline_seconds)
             try:
                 return jsonify(planner.plan(snap, req, deadline=deadline))
-            except GoogleError:
+            except GoogleError as exc:
                 _give_back("plan", deadline)
-                return _google_unavailable()
+                return _monthly_limit() if exc.kind == "monthly_limit" else _google_unavailable()
             except Exception:
                 _give_back("plan", deadline)
                 raise
             finally:
                 deadline.close()
+                _after_google()
         finally:
             plan_slots.release()
 
@@ -260,19 +284,20 @@ def register(app: Flask) -> None:
         if not google_slots.acquire(timeout=GOOGLE_SLOT_WAIT_SECONDS):
             return _busy()
         try:
-            if refused := _take_daily("autocomplete"):
+            if refused := _check_month("autocomplete") or _take_daily("autocomplete"):
                 return refused
             deadline = Deadline(config.get().google_timeout_seconds)
             try:
                 suggestions = gplaces.autocomplete(text, token, deadline=deadline)
-            except GoogleError:
+            except GoogleError as exc:
                 _give_back("autocomplete", deadline)
-                return _google_unavailable()
+                return _monthly_limit() if exc.kind == "monthly_limit" else _google_unavailable()
             except Exception:
                 _give_back("autocomplete", deadline)
                 raise
             finally:
                 deadline.close()
+                _after_google()
         finally:
             google_slots.release()
         return jsonify({"suggestions": suggestions, "attribution": sources.GOOGLE})
@@ -291,7 +316,7 @@ def register(app: Flask) -> None:
         if not google_slots.acquire(timeout=GOOGLE_SLOT_WAIT_SECONDS):
             return _busy()
         try:
-            if refused := _take_daily("resolve"):
+            if refused := _check_month("resolve") or _take_daily("resolve"):
                 return refused
             deadline = Deadline(config.get().google_timeout_seconds)
             try:
@@ -300,12 +325,13 @@ def register(app: Flask) -> None:
                 _give_back("resolve", deadline)
                 if exc.kind == "http" and exc.status in (400, 404):
                     raise PayloadError("找不到這個地點") from None
-                return _google_unavailable()
+                return _monthly_limit() if exc.kind == "monthly_limit" else _google_unavailable()
             except Exception:
                 _give_back("resolve", deadline)
                 raise
             finally:
                 deadline.close()
+                _after_google()
         finally:
             google_slots.release()
         if found is None:
@@ -318,3 +344,4 @@ def reset_for_tests() -> None:
         quota.clear()
     site_limiter.reset()
     ip_limiter.reset()
+    google_budget.reset_for_tests()
