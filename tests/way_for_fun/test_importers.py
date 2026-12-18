@@ -272,7 +272,7 @@ def test_parent_child_and_holiday_runs(db_config, monkeypatch):
     snap = cache.public.reload()
     assert {p.name for p in snap["places"]} >= {"臺中市大甲親子館", "桃園市桃園親子館"}
     today = timeutil.taipei_today()
-    assert cache.is_holiday(snap, today) is (today.weekday() >= 5 or (today.month, today.day) == (1, 1))
+    assert snap["holidays"][today][0] is (today.weekday() >= 5 or (today.month, today.day) == (1, 1))
     with db.connection() as conn:
         assert conn.execute("SELECT count(*) FROM holidays").fetchone()[0] in (365, 366)
 

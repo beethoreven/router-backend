@@ -28,7 +28,6 @@ BANDS = (
     Band("F", 36, 59, "3–4 歲"),
     Band("G", 60, 83, "5–6 歲"),
 )
-BAND_KEYS = "".join(b.key for b in BANDS)
 
 
 def valid_months(value) -> bool:

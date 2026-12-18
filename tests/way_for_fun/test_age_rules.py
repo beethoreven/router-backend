@@ -9,6 +9,9 @@ import pytest
 from apps.way_for_fun import age, age_rules, categories, suitability
 
 
+BAND_KEYS = "".join(b.key for b in age.BANDS)
+
+
 @pytest.mark.parametrize("months, band", [
     (0, "A"), (3, "A"), (4, "B"), (5, "B"), (6, "C"), (11, "C"), (12, "D"), (23, "D"),
     (24, "E"), (35, "E"), (36, "F"), (59, "F"), (60, "G"), (83, "G"),
@@ -41,7 +44,7 @@ def test_every_category_has_a_score_and_exactly_one_reason_per_band():
     for category, scores in age_rules.SCORES.items():
         assert len(scores) == len(age.BANDS) and all(s in (0, 1, 2, 3) for s in scores), category
         bands = "".join(b for b, _ in age_rules.REASONS[category])
-        assert sorted(bands) == sorted(age.BAND_KEYS), category
+        assert sorted(bands) == sorted(BAND_KEYS), category
         assert all(text.strip() for _, text in age_rules.REASONS[category])
 
 
@@ -72,11 +75,11 @@ def test_rules_with_the_same_code_do_not_overlap_in_age():
 
 
 def test_facility_weights_sum_to_one_for_every_band():
-    for band in age.BAND_KEYS:
+    for band in BAND_KEYS:
         weights = age_rules.facility_weights(band)
         assert abs(sum(weights.values()) - 1.0) < 1e-9
         assert set(weights) <= set(age_rules.FACILITY_LABELS)
-    assert sorted("".join(age_rules.FACILITY_WEIGHTS)) == sorted(age.BAND_KEYS)
+    assert sorted("".join(age_rules.FACILITY_WEIGHTS)) == sorted(BAND_KEYS)
 
 
 def test_rule_version_is_a_date():
