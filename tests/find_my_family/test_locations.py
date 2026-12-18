@@ -157,3 +157,44 @@ def test_rate_limit(client, mom, db, monkeypatch):
         **{**config.get().__dict__, "requests_per_minute": 3}))
     codes = [client.post("/api/v1/heartbeat", headers=h, json={"source": "android"}).status_code for _ in range(4)]
     assert codes == [200, 200, 200, 429]
+
+
+def test_background_load_backs_off_up_to_the_cap(monkeypatch):
+    """資料庫一直連不上時,背景重試越來越久才一次,最長 30 分鐘。"""
+    from apps.find_my_family import state as state_module
+
+    fs = state_module.FamilyState()
+    calls = {"n": 0}
+
+    def down_then_up():
+        calls["n"] += 1
+        if calls["n"] <= 9:
+            raise RuntimeError("db unreachable")
+        fs.loaded = True
+
+    waits = []
+    monkeypatch.setattr(fs, "_load", down_then_up)
+    monkeypatch.setattr(state_module.time, "sleep", waits.append)
+    fs._retry_until_loaded()
+    assert waits == [30, 60, 120, 240, 480, 960, 1800, 1800, 1800]
+    assert fs.loaded
+
+
+def test_background_load_stops_once_a_request_loaded_it(monkeypatch):
+    from apps.find_my_family import state as state_module
+
+    fs = state_module.FamilyState()
+
+    def down():
+        raise RuntimeError("db unreachable")
+
+    waits = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        fs.loaded = True  # 等待期間,一個請求的 ensure_loaded 已經載入成功
+
+    monkeypatch.setattr(fs, "_load", down)
+    monkeypatch.setattr(state_module.time, "sleep", sleep)
+    fs._retry_until_loaded()
+    assert waits == [30]
