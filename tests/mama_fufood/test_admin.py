@@ -245,3 +245,86 @@ def test_a_failed_cache_reload_is_reported_not_taken_for_a_failed_save(client, a
     monkeypatch.setattr(cache.public, "reload", reload)
     assert client.post("/api/admin/cache/reload", headers=h).status_code == 200
     assert client.post("/api/v1/check", json=body, headers=pass_headers()).get_json()["force_update"] is True
+
+
+# ── 發布與刪除草稿不能交錯 ──
+
+def _in_thread(fn):
+    """在另一條執行緒跑 fn;回傳一個函式,等它結束並拿回結果或例外。"""
+    import threading
+    import time
+
+    out = {}
+
+    def run():
+        try:
+            out["value"] = fn()
+        except Exception as exc:  # noqa: BLE001
+            out["error"] = exc
+
+    t = threading.Thread(target=run)
+    t.start()
+    time.sleep(0.5)  # 夠它走到另一個交易握著的鎖
+    assert t.is_alive(), "應該在等另一個交易的鎖"
+
+    def wait():
+        t.join(10)
+        return out
+
+    return wait
+
+
+def _draft_food(client, admin_token, name="新菜") -> int:
+    h = admin_headers(admin_token)
+    group = client.get("/api/admin/overview", headers=h).get_json()["draft"]["groups"][0]["id"]
+    resp = client.post("/api/admin/foods", json={"group_id": group, "name": name, "emoji": "🥕"}, headers=h)
+    assert resp.status_code == 201, resp.get_json()
+    return resp.get_json()["id"]
+
+
+def test_deleting_a_draft_while_it_is_being_published_deletes_nothing(client, admin_token):
+    """兩位管理員:一位發布,一位同時刪掉同一個(到那時還沒發布的)食材。"""
+    import psycopg
+
+    from apps.mama_fufood import datasets
+    from tests.conftest import TEST_DATABASE_URL
+
+    food_id = _draft_food(client, admin_token)
+    with psycopg.connect(TEST_DATABASE_URL) as publisher, publisher.cursor() as cur:
+        datasets.publish(cur, "food_list", "admin@example.com")      # 還沒 commit
+
+        def delete():
+            with psycopg.connect(TEST_DATABASE_URL) as deleter, deleter.cursor() as dcur:
+                datasets.delete_food(dcur, food_id)
+
+        wait = _in_thread(delete)
+        publisher.commit()
+    out = wait()
+    assert isinstance(out.get("error"), datasets.EditError), "先發布了:不能再刪"
+    foods = client.get("/api/admin/overview", headers=admin_headers(admin_token)).get_json()["draft"]["foods"]
+    assert food_id in [f["id"] for f in foods]
+
+
+def test_publishing_while_a_draft_is_being_deleted_leaves_it_out(client, admin_token):
+    import psycopg
+
+    from apps.mama_fufood import datasets
+    from tests.conftest import TEST_DATABASE_URL
+
+    gone = _draft_food(client, admin_token, "刪掉")
+    kept = _draft_food(client, admin_token, "留下")
+    with psycopg.connect(TEST_DATABASE_URL) as deleter, deleter.cursor() as cur:
+        datasets.delete_food(cur, gone)                                # 還沒 commit
+
+        def publish():
+            with psycopg.connect(TEST_DATABASE_URL) as publisher, publisher.cursor() as pcur:
+                return datasets.publish(pcur, "food_list", "admin@example.com")
+
+        wait = _in_thread(publish)
+        deleter.commit()
+    out = wait()
+    assert "error" not in out, out
+    with psycopg.connect(TEST_DATABASE_URL) as conn:
+        content = datasets.latest(conn.cursor(), "food_list")["content"]
+    ids = [f["id"] for f in content["foods"]]
+    assert kept in ids and gone not in ids, "新版本不會列出已經刪掉的食材"
