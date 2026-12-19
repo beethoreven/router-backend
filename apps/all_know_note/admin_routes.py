@@ -6,11 +6,10 @@ Writes take only whitelisted fields (each module validates); request bodies neve
 
 from __future__ import annotations
 
-import json
 
 from flask import Blueprint, g, jsonify, request
 
-from shared import google_auth, payload
+from shared import feedback_logs, google_auth, payload
 from shared.admin_auth import normalize_email
 from shared.quota import DailyCounter
 
@@ -270,23 +269,9 @@ def get_feedback(feedback_id):
     item = _edit(feedback_db.get, str(feedback_id))
     if item is None:
         return _error(404, "not_found", "找不到這則意見回饋")
-    attachment = item.pop("attachment")
-    item["logs"] = None
-    if attachment is not None:
-        try:
-            raw = payload.gunzip_limited(bytes(attachment), 4 * 1024 * 1024)
-            try:
-                logs = json.loads(raw.decode("utf-8"))
-            # A report stored before the submit check (routes._check_log_bundle) can nest too deep to
-            # parse (RecursionError) or to send back (json.dumps gives up sooner); it is shown as text,
-            # so it can still be opened and deleted.
-            # ValueError also covers integers past Python's 4300-digit limit (json.JSONDecodeError is one).
-            except (UnicodeDecodeError, ValueError, RecursionError):
-                logs = None
-            ok = isinstance(logs, dict) and not textutil.too_deep(logs)
-            item["logs"] = logs if ok else {"text": raw.decode("utf-8", errors="replace")}
-        except payload.PayloadError:
-            item["logs"] = {"text": "（記錄檔解不開）"}
+    # A report stored before submit checked the bundle is shown as text when it can't be shown as JSON,
+    # so it can still be opened and deleted (shared.feedback_logs).
+    item["logs"] = feedback_logs.for_console(item.pop("attachment"), 4 * 1024 * 1024)
     return jsonify(item)
 
 

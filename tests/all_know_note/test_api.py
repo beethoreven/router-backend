@@ -582,16 +582,17 @@ def test_feedback_attachment_is_checked_after_the_attempt_is_counted(client):
 
 
 def test_feedback_attachment_waits_its_turn_and_is_503_when_it_can_t(client, monkeypatch):
-    """One bundle is unpacked at a time; 503 (not 400) keeps the report queued in the app."""
-    from apps.all_know_note import routes
+    """One bundle is unpacked at a time in the whole process, whichever app it came to (here: another
+    app holds the slot); 503 (not 400) keeps the report queued in the app."""
+    from shared import feedback_logs
 
-    monkeypatch.setattr(routes, "ATTACHMENT_WAIT_SECONDS", 0.05)
-    assert routes._attachment_parsing.acquire(timeout=1)
+    monkeypatch.setattr(feedback_logs, "WAIT_SECONDS", 0.05)
+    assert feedback_logs._parsing.acquire(timeout=1)
     try:
         resp = client.post(FEEDBACK, json=_feedback(kind="problem", attachment=_gz64(APP_LOG_BUNDLE)),
                            headers=pass_for("u-busy"))
     finally:
-        routes._attachment_parsing.release()
+        feedback_logs._parsing.release()
     assert resp.status_code == 503 and resp.get_json()["code"] == "busy"
     resp = client.post(FEEDBACK, json=_feedback(kind="problem", attachment=_gz64(APP_LOG_BUNDLE)),
                        headers=pass_for("u-busy"))

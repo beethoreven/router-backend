@@ -1,0 +1,87 @@
+"""POST /all-know-note/api/v1/session/revoke-all: sign this account out of every device."""
+
+from __future__ import annotations
+
+import pytest
+
+from shared import pass_revocations
+from tests.all_know_note.conftest import pass_for
+
+P = "/all-know-note/api/v1"
+
+
+def _sign_in(client, sub="u1", email="me@example.com") -> dict:
+    resp = client.post(f"{P}/session", headers={"Authorization": f"Bearer tok:{sub}:{email}"})
+    assert resp.status_code == 200, resp.get_json()
+    return {"Authorization": f"Bearer {resp.get_json()['token']}"}
+
+
+def _check(client, headers):
+    return client.post(f"{P}/check", json={"app_version": "0.1.0", "platform": "android", "fonts_version": None},
+                       headers=headers)
+
+
+def test_every_earlier_pass_of_the_account_is_refused_and_a_new_sign_in_works(client):
+    asking = _sign_in(client)
+    older = pass_for("u1", now=1_790_000_000)
+    other = pass_for("u2", "other@example.com")
+    assert _check(client, asking).status_code == 200 and _check(client, older).status_code == 200
+
+    resp = client.post(f"{P}/session/revoke-all", headers=asking)
+    assert resp.status_code == 200 and resp.get_json() == {"status": "ok"}
+
+    for headers in (asking, older):
+        assert _check(client, headers).status_code == 401
+        assert client.post(f"{P}/feedback", json={}, headers=headers).status_code == 401
+    assert client.post(f"{P}/session/revoke-all", headers=asking).status_code == 401
+    assert _check(client, other).status_code == 200, "another account is not affected"
+    fresh = _sign_in(client)
+    assert _check(client, fresh).status_code == 200
+
+
+def test_a_sign_in_in_the_same_second_as_the_revoke_works(client, monkeypatch):
+    monkeypatch.setattr(pass_revocations, "_now", lambda: 1_800_000_000.5)
+    asking = _sign_in(client)
+    assert client.post(f"{P}/session/revoke-all", headers=asking).status_code == 200
+    fresh = _sign_in(client)
+    assert _check(client, asking).status_code == 401
+    assert _check(client, fresh).status_code == 200
+
+
+def test_the_revoke_outlives_a_restart(client):
+    from apps.all_know_note import auth
+
+    asking = _sign_in(client)
+    assert client.post(f"{P}/session/revoke-all", headers=asking).status_code == 200
+    auth.passes.reset_for_tests()   # memory gone, as after a deploy
+    assert _check(client, asking).status_code == 401
+
+
+def test_an_old_pass_renewed_before_the_revoke_is_refused_after_it(client):
+    old = pass_for("u1", now=__import__("time").time() - 40 * 86400)
+    renewed = _check(client, old).get_json()["session_token"]
+    assert client.post(f"{P}/session/revoke-all", headers=old).status_code == 200
+    assert _check(client, {"Authorization": f"Bearer {renewed}"}).status_code == 401
+
+
+@pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer tok:u1:me@example.com"},
+                                     {"Authorization": "Bearer akn1.eyJ2IjoxfQ.forged"}])
+def test_it_needs_our_pass(client, headers):
+    resp = client.post(f"{P}/session/revoke-all", headers=headers)
+    assert resp.status_code == 401 and resp.get_json()["code"] == "invalid_token"
+
+
+def test_a_database_that_cannot_be_read_is_503_not_401(client, monkeypatch):
+    """Before the revocations are read, an unreachable database keeps the user signed in (503)."""
+    from apps.all_know_note import auth, db
+
+    headers = pass_for()
+    auth.passes.reset_for_tests()
+
+    def down(*_a, **_k):
+        import psycopg
+        raise psycopg.OperationalError("down")
+
+    monkeypatch.setattr(db.database, "connection", down)
+    resp = _check(client, headers)
+    assert resp.status_code == 503 and resp.get_json()["code"] in ("auth_unavailable", "db_unavailable")
