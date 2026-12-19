@@ -25,7 +25,7 @@ def _check(client, headers):
 
 def test_every_earlier_pass_of_the_account_is_refused_and_a_new_sign_in_works(client, db):
     asking = _sign_in(client)
-    older = pass_headers("user-1", now=1_790_000_000)
+    older = pass_headers("user-1", now=time.time() - 3600)  # signed in an hour ago
     other = pass_headers("user-2", "other@example.com")
     assert _check(client, asking).status_code == 200 and _check(client, older).status_code == 200
 
@@ -43,7 +43,8 @@ def test_every_earlier_pass_of_the_account_is_refused_and_a_new_sign_in_works(cl
 
 
 def test_a_sign_in_in_the_same_second_as_the_revoke_works(client, db, monkeypatch):
-    monkeypatch.setattr(pass_revocations, "_now", lambda: 1_800_000_000.5)
+    second = int(time.time()) + 0.5   # sign-in, revoke and sign-in again all in this one second
+    monkeypatch.setattr(pass_revocations, "_now", lambda: second)
     asking = _sign_in(client)
     assert client.post("/api/v1/session/revoke-all", headers=asking).status_code == 200
     fresh = _sign_in(client)

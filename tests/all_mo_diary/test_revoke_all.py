@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from shared import pass_revocations
@@ -23,7 +25,7 @@ def _check(diary, headers):
 
 def test_every_earlier_pass_of_the_account_is_refused_and_a_new_sign_in_works(diary):
     asking = _sign_in(diary)
-    older = pass_for("u1", now=1_790_000_000)
+    older = pass_for("u1", now=time.time() - 3600)  # signed in an hour ago
     other = pass_for("u2", "other@example.com")
     assert _check(diary, asking).status_code == 200 and _check(diary, older).status_code == 200
 
@@ -41,7 +43,8 @@ def test_every_earlier_pass_of_the_account_is_refused_and_a_new_sign_in_works(di
 
 
 def test_a_sign_in_in_the_same_second_as_the_revoke_works(diary, monkeypatch):
-    monkeypatch.setattr(pass_revocations, "_now", lambda: 1_800_000_000.5)
+    second = int(time.time()) + 0.5   # sign-in, revoke and sign-in again all in this one second
+    monkeypatch.setattr(pass_revocations, "_now", lambda: second)
     asking = _sign_in(diary)
     assert diary.post(f"{P}/session/revoke-all", headers=asking).status_code == 200
     fresh = _sign_in(diary)
@@ -59,7 +62,7 @@ def test_the_revoke_outlives_a_restart(diary):
 
 
 def test_an_old_pass_renewed_before_the_revoke_is_refused_after_it(diary):
-    old = pass_for("u1", now=__import__("time").time() - 40 * 86400)
+    old = pass_for("u1", now=time.time() - 40 * 86400)
     renewed = _check(diary, old).get_json()["session_token"]
     assert diary.post(f"{P}/session/revoke-all", headers=old).status_code == 200
     assert _check(diary, {"Authorization": f"Bearer {renewed}"}).status_code == 401
