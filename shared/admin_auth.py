@@ -5,6 +5,7 @@
         secret=lambda: config.get().session_secret,
         first_admin=lambda: config.get().first_admin_email,
         idle_days=lambda: config.get().session_idle_days,
+        max_days=lambda: config.get().session_max_days,     # optional
         cache_ttl=lambda: config.get().auth_cache_ttl_seconds,
     )
 
@@ -21,6 +22,9 @@ Sessions (`admin.sessions`) — decoupled from Google's ID token:
   hashes, signing everyone out once.
 - Sliding expiry: it expires only after `idle_days` days without any request, so nobody is signed out
   mid-task. last_seen_at is written at most once an hour.
+- Optional absolute expiry (`max_days`, counted from created_at): without it a session that is used at
+  least once every `idle_days` days never ends, so a stolen token works for good. An app that passes it
+  signs its admins out once that many days after they signed in, however active they are.
 - The tag key comes from the app's secret and `purpose`. Keep the purpose (and the sessions table name)
   the app used before moving here, and existing admin sessions survive the move.
 
@@ -115,13 +119,22 @@ class AdminSessions:
     """Rows: (token_hash TEXT PRIMARY KEY, email TEXT, created_at, last_seen_at TIMESTAMPTZ)."""
 
     def __init__(self, *, purpose: bytes, secret: Callable[[], str], idle_days: Callable[[], int],
-                 table: str = "admin_sessions"):
+                 max_days: Callable[[], int] | None = None, table: str = "admin_sessions"):
         if not purpose:
             raise ValueError("purpose must be a non-empty byte string unique to this app")
         self._purpose = purpose
         self._secret = secret
         self._idle_days = idle_days
+        self._max_days = max_days
         self.table = _table(table)
+
+    def _alive_sql(self) -> tuple[str, tuple]:
+        """SQL condition (and its parameters) for a session that hasn't expired."""
+        sql, args = "last_seen_at > now() - make_interval(days => %s)", (self._idle_days(),)
+        if self._max_days is not None:
+            sql += " AND created_at > now() - make_interval(days => %s)"
+            args += (self._max_days(),)
+        return sql, args
 
     def enabled(self) -> bool:
         return bool(self._secret())
@@ -144,13 +157,13 @@ class AdminSessions:
         return token
 
     def resolve(self, cur, token: object) -> str | None:
-        """The email for a valid token; None if invalid or idle too long (an expired row is deleted)."""
+        """The email for a valid token; None if invalid, idle too long or past max_days (an expired row is
+        deleted)."""
         if not self.looks_valid(token):
             return None
         key = _hash(token)
-        cur.execute(
-            f"SELECT email, last_seen_at > now() - make_interval(days => %s) FROM {self.table}"
-            " WHERE token_hash = %s", (self._idle_days(), key))
+        alive, args = self._alive_sql()
+        cur.execute(f"SELECT email, {alive} FROM {self.table} WHERE token_hash = %s", (*args, key))
         row = cur.fetchone()
         if row is None:
             return None
@@ -171,8 +184,8 @@ class AdminSessions:
         cur.execute(f"DELETE FROM {self.table} WHERE email = %s", (email.lower().strip(),))
 
     def purge_expired(self, cur) -> int:
-        cur.execute(f"DELETE FROM {self.table} WHERE last_seen_at <= now() - make_interval(days => %s)",
-                    (self._idle_days(),))
+        alive, args = self._alive_sql()
+        cur.execute(f"DELETE FROM {self.table} WHERE NOT ({alive})", args)
         return cur.rowcount
 
 
@@ -216,11 +229,13 @@ class AdminList:
 class AdminAuth:
     def __init__(self, app: str, *, database: Database, purpose: bytes, secret: Callable[[], str],
                  first_admin: Callable[[], str], idle_days: Callable[[], int], cache_ttl: Callable[[], int],
+                 max_days: Callable[[], int] | None = None,
                  sessions_table: str = "admin_sessions", admins_table: str = "admins"):
         self.app = app
         self._database = database
         self._cache_ttl = cache_ttl
-        self.sessions = AdminSessions(purpose=purpose, secret=secret, idle_days=idle_days, table=sessions_table)
+        self.sessions = AdminSessions(purpose=purpose, secret=secret, idle_days=idle_days, max_days=max_days,
+                                      table=sessions_table)
         self.admins = AdminList(first_admin=first_admin, table=admins_table)
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[float, str]] = {}

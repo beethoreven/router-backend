@@ -93,6 +93,36 @@ def test_deletion_requests_do_not_keep_the_address(client):
     assert "user@example.com" not in str(_rows(client, admin))
 
 
+def test_opening_a_feedback_report_is_recorded_without_the_address(client):
+    import uuid
+
+    from tests.all_know_note.conftest import pass_for
+
+    fid = str(uuid.uuid4())
+    report = {"id": fid, "kind": "suggestion", "description": "很好用", "device_time": "2026-11-11T12:00:00+08:00",
+              "install_id": str(uuid.uuid4()), "app_version": "0.1.0", "build_number": "10",
+              "device_model": "Pixel", "os_version": "Android 15", "snapshot": {"notes": 3}}
+    assert client.post("/all-know-note/api/v1/feedback", json=report,
+                       headers=pass_for("u1", "user@example.com")).status_code == 201
+    admin = admin_headers(client)
+    assert client.get(f"{ADMIN}/feedback", headers=admin).status_code == 200    # the list: not recorded
+    assert client.get(f"{ADMIN}/feedback/{fid}", headers=admin).status_code == 200
+    missing = str(uuid.uuid4())
+    assert client.get(f"{ADMIN}/feedback/{missing}", headers=admin).status_code == 404
+
+    rows = _rows(client, admin)
+    got = [(r["actor"], r["action"], r["target"], r["result"]) for r in rows[:2]]
+    assert got == [
+        ("admin@example.com", "note_admin.get_feedback", f"feedback_id={missing}", "failed"),
+        ("admin@example.com", "note_admin.get_feedback", f"feedback_id={fid}", "ok"),
+    ]
+    assert rows[2]["action"] == "note_admin.login"
+    assert "user@example.com" not in str(rows) and "很好用" not in str(rows)
+    # Without a session nothing is read and nothing is recorded.
+    assert client.get(f"{ADMIN}/feedback/{fid}").status_code == 401
+    assert len(_rows(client, admin)) == len(rows)
+
+
 def test_rows_past_180_days_are_dropped_on_the_next_write(client):
     admin = admin_headers(client)
     _sql("INSERT INTO admin_audit_log (at, actor, action, result) "

@@ -25,6 +25,7 @@ admin = AdminAuth(
     secret=lambda: config.get().session_secret,
     first_admin=lambda: config.get().first_admin_email,
     idle_days=lambda: config.get().session_idle_days,
+    max_days=lambda: config.get().session_max_days,
     cache_ttl=lambda: config.get().auth_cache_ttl_seconds,
     sessions_table="admin_sessions",
     admins_table="admins",

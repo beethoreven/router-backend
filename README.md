@@ -55,8 +55,8 @@ API 每個 App 不同，留在各自的 App；跟 API 沒有直接關係的安�
 |---|---|
 | `google_auth` | 驗 Google ID Token：形狀與 `kid` 先擋、Google 公鑰快取、抓公鑰 10 秒逾時；「無效」回 None、「Google 連不上」丟 `VerificationUnavailable`（回 503，不登出） |
 | `app_pass` | App 自己的無狀態登入通行證（HMAC、180 天、30 天後換新） |
-| `admin_auth` | 管理後台：session（只存 token 的 SHA-256、滑動到期）、管理員名單、`require_admin` 門 |
-| `audit_log` | 管理後台的操作紀錄：每個寫入與被拒絕的請求，不記內容與 IP |
+| `admin_auth` | 管理後台：session（只存 token 的 SHA-256、滑動到期，可另設從登入算起的絕對效期）、管理員名單、`require_admin` 門 |
+| `audit_log` | 管理後台的操作紀錄：每個寫入與被拒絕的請求，以及 App 指定要記的讀取（例如打開一則意見回饋），不記內容與 IP |
 | `database` | 每次開一條連線、每個 App 與整個行程兩層上限、逾時、advisory lock 下建表一次 |
 | `payload` | 請求大小上限、gzip 解壓上限（防壓縮炸彈） |
 | `quota` | 每人每天的次數（記憶體、台北時間） |
@@ -247,8 +247,8 @@ APIs differ per app and stay in each app; security mechanisms and infrastructure
 |---|---|
 | `google_auth` | Verifies Google ID tokens: shape and `kid` checked first, Google's keys cached, 10 s timeout on fetching them; "invalid" returns None, "Google unreachable" raises `VerificationUnavailable` (answered 503, no sign-out) |
 | `app_pass` | Each app's own stateless sign-in pass (HMAC, 180 days, renewed after 30) |
-| `admin_auth` | Admin dashboards: sessions (only the token's SHA-256 is stored, sliding expiry), the admin list, the `require_admin` gate |
-| `audit_log` | The admin dashboards' audit log: every write and every refused request, without contents or IPs |
+| `admin_auth` | Admin dashboards: sessions (only the token's SHA-256 is stored, sliding expiry, optionally an absolute limit counted from sign-in), the admin list, the `require_admin` gate |
+| `audit_log` | The admin dashboards' audit log: every write and every refused request, plus the reads an app marks (such as opening one feedback report), without contents or IPs |
 | `database` | One connection per use, two caps (per app and per process), timeouts, tables created once under an advisory lock |
 | `payload` | Request size limit and a gzip decompression limit (against compression bombs) |
 | `quota` | Per-person daily counts (in memory, Taipei time) |

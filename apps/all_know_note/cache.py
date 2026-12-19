@@ -29,8 +29,11 @@ public = SnapshotCache(
 
 
 def status() -> dict:
+    """What the copy holds, for the admin console to compare with the database: the font list version
+    and when the app config (minimum version, announcement) was last changed."""
     snap = public.snapshot()
     if snap is None:
-        return {"loaded": False, "fonts_version": None, "loaded_at": None}
+        return {"loaded": False, "fonts_version": None, "app_config_updated_at": None, "loaded_at": None}
     return {"loaded": True, "loaded_at": snap["loaded_at"],
-            "fonts_version": snap["fonts"]["version"] if snap["fonts"] else None}
+            "fonts_version": snap["fonts"]["version"] if snap["fonts"] else None,
+            "app_config_updated_at": snap["app_config"]["updated_at"]}

@@ -132,7 +132,8 @@ class _Body:
 
 
 def upload(stream, length: int, font_id: int, repo: str, token: str) -> dict:
-    """Uploads `length` bytes from `stream` as a new release asset. Returns the info fonts.set_file() takes."""
+    """Uploads `length` bytes from `stream` as a new release asset. Returns the info fonts.set_file() takes,
+    plus "asset_id" (pop it first) for delete_asset()."""
     if not repo or not token:
         raise UploadError("後端還沒設定字體的 GitHub repo（ALL_KNOW_NOTE__FONTS_REPO、ALL_KNOW_NOTE__GITHUB_TOKEN）", 503)
     if length <= 0:
@@ -169,6 +170,8 @@ def upload(stream, length: int, font_id: int, repo: str, token: str) -> dict:
     asset = resp.json()
     log.info("font %s uploaded as %s (%d bytes)", font_id, name, hasher.download_bytes)
     return {
+        # Only for delete_asset() if the file can't be recorded; not part of what set_file() stores.
+        "asset_id": asset.get("id"),
         "file_name": name,
         "download_url": asset["browser_download_url"],
         "download_bytes": hasher.download_bytes,
@@ -176,6 +179,21 @@ def upload(stream, length: int, font_id: int, repo: str, token: str) -> dict:
         "font_bytes": hasher.font_bytes,
         "font_sha256": hasher.font_sha.hexdigest(),
     }
+
+
+def delete_asset(asset_id, repo: str, token: str) -> None:
+    """Removes an uploaded file that ended up unused (its font was deleted during the upload). Best effort:
+    a stray asset is harmless, as nothing lists it."""
+    if not asset_id:
+        return
+    try:
+        resp = requests.delete(f"{API}/repos/{repo}/releases/assets/{asset_id}", headers=_headers(token), timeout=20)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not delete unused font asset: %s", type(exc).__name__)
+        return
+    # requests doesn't raise on an error answer: a token without the right, an asset already gone.
+    if not 200 <= resp.status_code < 300:
+        log.warning("could not delete unused font asset: GitHub answered %s", resp.status_code)
 
 
 def _delete_asset(resp, repo: str, token: str) -> None:

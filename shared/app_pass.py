@@ -32,6 +32,10 @@ import time
 _DAY = 24 * 60 * 60
 _MAX_LEN = 1024
 _PREFIX_SHAPE = re.compile(r"^[a-z]{2,6}[0-9]\.$")
+# What follows the prefix: base64url body, a dot, base64url signature. Anything else (a non-ASCII
+# character, say) is refused before the signature is compared: hmac.compare_digest raises TypeError
+# on non-ASCII str, which would surface as a 500 instead of a 401.
+_REST_SHAPE = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 
 
 def _b64(data: bytes) -> str:
@@ -82,11 +86,11 @@ class AppPass:
         """{"sub", "email", "renew"} for a genuine, unexpired pass; otherwise None. No database, no network."""
         if not secret or not self.looks_like(token) or len(token) > _MAX_LEN:
             return None
-        body, dot, sig = token[len(self.prefix):].partition(".")
-        if not dot:
+        rest = token[len(self.prefix):]
+        if not _REST_SHAPE.fullmatch(rest):
             return None
-        expected = _b64(hmac.new(self._key(secret), body.encode("ascii", errors="replace"),
-                                 hashlib.sha256).digest())
+        body, _dot, sig = rest.partition(".")
+        expected = _b64(hmac.new(self._key(secret), body.encode("ascii"), hashlib.sha256).digest())
         if not hmac.compare_digest(expected, sig):
             return None
         try:
