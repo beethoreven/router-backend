@@ -100,7 +100,7 @@ def session():
     issued = passes.issue(claims["sub"], claims["email"], google_iat=claims.get("iat"))
     if issued is None:
         rejections.note("signed out everywhere since the Google token")
-        return _error(401, "invalid_token", "這個帳號已登出所有裝置，請重新登入")
+        return _error(401, "signed_out_everywhere", "這個帳號已登出所有裝置，請重新登入")
     token, exp = issued
     return jsonify({"token": token, "expires_at": exp})
 

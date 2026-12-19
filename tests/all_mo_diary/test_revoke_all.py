@@ -126,6 +126,6 @@ def test_a_google_token_from_before_the_revoke_can_not_sign_back_in(diary, monke
     assert diary.post(f"{P}/session/revoke-all", headers=asking).status_code == 200
 
     again = sign_in("u9", kept_elsewhere)
-    assert again.status_code == 401 and again.get_json()["code"] == "invalid_token"
+    assert again.status_code == 401 and again.get_json()["code"] == "signed_out_everywhere"
     assert sign_in("u9", now + 2).status_code == 200, "a new Google token after the revoke works"
     assert sign_in("u10", kept_elsewhere).status_code == 200, "another account is not affected"
