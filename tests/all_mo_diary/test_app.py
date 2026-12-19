@@ -142,3 +142,42 @@ def test_a_version_is_ascii_digits_only(diary, version):
     resp = diary.post(f"{APP}/api/v1/check", json={"app_version": version, "platform": "android", "fonts_version": None},
                       headers=pass_for())
     assert resp.status_code == 400
+
+
+# ── The same guards as the other apps on this service (shared code; these keep them wired in) ──
+
+def test_a_body_with_a_huge_integer_is_400_not_500(diary):
+    resp = diary.post(f"{APP}/api/v1/check", data=b'{"app_version": ' + b"1" * 5000 + b"}",
+                      content_type="application/json", headers=pass_for())
+    assert resp.status_code == 400
+
+
+@pytest.mark.parametrize("path", ["/api/v1/check", "/api/v1/feedback", "/api/v1/convert", "/api/v1/session/revoke-all"])
+def test_pass_with_a_non_ascii_signature_is_401_not_500(diary, path):
+    token = pass_for()["Authorization"]
+    resp = diary.post(APP + path, json={}, headers={"Authorization": token + "é"})
+    assert resp.status_code == 401 and resp.get_json()["code"] == "invalid_token"
+
+
+def test_a_request_without_a_pass_never_reaches_google(diary, monkeypatch):
+    from shared import google_auth
+
+    monkeypatch.setattr(google_auth, "verify", lambda *a: pytest.fail("asked Google"))
+    google_token = {"Authorization": "Bearer tok:u1:me@example.com"}
+    for path in ("/api/v1/check", "/api/v1/feedback", "/api/v1/convert", "/api/v1/session/revoke-all"):
+        assert diary.post(APP + path, json={}, headers=google_token).status_code == 401, path
+
+
+def test_an_oversized_feedback_is_401_without_a_pass_and_413_with_one(diary):
+    big = {"data": b"x" * 2_000_000, "content_type": "application/json"}
+    assert diary.post(f"{APP}/api/v1/feedback", headers={"Authorization": "Bearer not-a-pass"}, **big).status_code == 401
+    assert diary.post(f"{APP}/api/v1/feedback", headers=pass_for(), **big).status_code == 413
+
+
+def test_the_service_reports_this_app_loaded_without_any_setting():
+    """The code is deployed before its variables exist: that must not stop the service."""
+    from router.root import build
+
+    resp = build(environ={}).test_client().get("/ready")
+    assert resp.status_code == 200
+    assert resp.get_json()["apps"]["all-mo-diary"] == {"loaded": True, "error": None}
