@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from flask import Blueprint, g, jsonify, request
+from psycopg import errors as pg_errors
 
 from shared import feedback_logs, google_auth, payload
 from shared.admin_auth import normalize_email
@@ -47,6 +48,14 @@ def _body() -> dict:
 @bp.errorhandler(payload.PayloadError)
 def _payload_error(exc):
     return _error(exc.status, exc.code, str(exc))
+
+
+@bp.errorhandler(pg_errors.ForeignKeyViolation)
+def _group_changed_meanwhile(_exc):
+    # 唯一的外鍵是「食材屬於哪個分組」。兩位管理員同時操作時才會走到這裡:一位刪分組(那時分組裡
+    # 還沒有食材),另一位同時把食材新增或移到這個分組。兩邊各自檢查都沒問題,資料庫最後擋下其中一個。
+    # 回 409 加說明(不是 500):重新整理就會看到現在的樣子。
+    return _error(409, "conflict", "這個分組剛被刪除，或同時有人在這個分組加了食材；請重新整理後再試")
 
 
 @bp.errorhandler(datasets.EditError)

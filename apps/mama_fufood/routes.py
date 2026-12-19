@@ -11,8 +11,11 @@ import base64
 import binascii
 import gzip
 import json
+import logging
 import re
 import threading
+import traceback
+from pathlib import Path
 
 from flask import Blueprint, jsonify, request
 from psycopg.types.json import Jsonb
@@ -28,6 +31,7 @@ from .auth import passes, rejections, secret
 from .textutil import parse_version
 
 bp = Blueprint("public", __name__)
+log = logging.getLogger(__name__)
 
 # 每日檢查的內容很小(版本號而已),上限給 16 KB。
 CHECK_MAX_BYTES = 16 * 1024
@@ -388,7 +392,11 @@ def convert():
             converted, missing = export_formats.convert(data)
             if not missing and export_formats.validate(converted):
                 raise ValueError("轉換結果沒有通過檢查")
-        except Exception:  # noqa: BLE001 - 轉換程式的錯;不記內容,把額度還回去
+        except Exception as exc:  # noqa: BLE001 - 轉換程式的錯:把額度還回去
+            # 只記例外的型別與發生的位置:例外的訊息可能引用到紀錄內容,不能記。
+            where = traceback.extract_tb(exc.__traceback__)[-1]
+            log.error("format conversion failed from v%s: %s at %s:%s",
+                      version, type(exc).__name__, Path(where.filename).name, where.lineno)
             convert_quota.give_back(claims["sub"])
             return _error(500, "convert_failed", "轉換失敗，請把這個問題回報給我們")
         return _gzip_json({"format_version": export_formats.CURRENT, "data": converted, "missing": missing})

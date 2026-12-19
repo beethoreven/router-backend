@@ -100,16 +100,18 @@ def test_five_per_day(client, monkeypatch):
     assert _post(client, load_sample(CUR)).status_code == 429
 
 
-def test_converter_bug_gives_the_quota_back(client, monkeypatch):
+def test_converter_bug_gives_the_quota_back(client, monkeypatch, caplog):
     _fake_v2(monkeypatch)
 
     def broken(_data):
-        raise RuntimeError("bug")
+        raise RuntimeError("小寶今天吃了南瓜")
 
     monkeypatch.setitem(export_formats.CONVERTERS, CUR, broken)
     resp = _post(client, load_sample(CUR))
     assert resp.status_code == 500
     assert public.convert_quota.used("user-1") == 0
+    assert "RuntimeError" in caplog.text and "test_convert.py" in caplog.text, "失敗要留下型別與位置"
+    assert "南瓜" not in caplog.text, "但不能留下紀錄的內容"
 
 
 def test_uncompressed_or_oversized_bodies(client, monkeypatch):

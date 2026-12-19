@@ -45,6 +45,8 @@ class MamaFufoodConfig:
     start_cache_loader: bool = True
     # App 的 Release 在哪個公開的 repo(每日檢查會回報最新版本);空白就不查。
     app_repo: str = "beethoreven/mama-fufood-app"
+    # 查最新版本時帶的 GitHub 金鑰(選填,只要讀公開 repo 的權限;不帶時 API 每個 IP 每小時 60 次)。
+    github_token: str = field(default="", repr=False)
     latest_release_ttl_seconds: int = 3600
 
     @classmethod
@@ -67,6 +69,7 @@ class MamaFufoodConfig:
             auth_cache_ttl_seconds=s.int("AUTH_CACHE_TTL_SECONDS", 30),
             start_cache_loader=s.text("START_CACHE_LOADER", "1") != "0",
             app_repo=s.text("APP_REPO", cls.app_repo),
+            github_token=s.text("GITHUB_TOKEN"),
             latest_release_ttl_seconds=s.int("LATEST_RELEASE_TTL_SECONDS", 3600),
         )
 

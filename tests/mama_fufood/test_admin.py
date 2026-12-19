@@ -328,3 +328,53 @@ def test_publishing_while_a_draft_is_being_deleted_leaves_it_out(client, admin_t
         content = datasets.latest(conn.cursor(), "food_list")["content"]
     ids = [f["id"] for f in content["foods"]]
     assert kept in ids and gone not in ids, "新版本不會列出已經刪掉的食材"
+
+
+# ── 新增食材與刪除分組交錯:409,不是 500 ──
+
+def _empty_group(client, admin_token) -> int:
+    resp = client.post("/api/admin/groups", json={"name": "新組", "emoji": "🥦"}, headers=admin_headers(admin_token))
+    assert resp.status_code == 201, resp.get_json()
+    return resp.get_json()["id"]
+
+
+def test_adding_a_food_while_its_group_is_being_deleted_is_409(client, admin_token):
+    import psycopg
+
+    from apps.mama_fufood import datasets
+    from tests.conftest import TEST_DATABASE_URL
+
+    group = _empty_group(client, admin_token)
+    with psycopg.connect(TEST_DATABASE_URL) as deleter, deleter.cursor() as cur:
+        datasets.delete_group(cur, group)                              # 還沒 commit
+
+        def add_food():
+            return client.post("/api/admin/foods", json={"group_id": group, "name": "新菜", "emoji": "🥕"},
+                               headers=admin_headers(admin_token))
+
+        wait = _in_thread(add_food)
+        deleter.commit()
+    resp = wait()["value"]
+    assert resp.status_code == 409 and resp.get_json()["code"] == "conflict", resp.get_json()
+    assert "重新整理" in resp.get_json()["error"]
+
+
+def test_deleting_a_group_while_a_food_is_being_added_to_it_is_409(client, admin_token):
+    import psycopg
+
+    from apps.mama_fufood import datasets
+    from tests.conftest import TEST_DATABASE_URL
+
+    group = _empty_group(client, admin_token)
+    with psycopg.connect(TEST_DATABASE_URL) as adder, adder.cursor() as cur:
+        datasets.create_food(cur, {"group_id": group, "name": "新菜", "emoji": "🥕"})   # 還沒 commit
+
+        def delete_group():
+            return client.delete(f"/api/admin/groups/{group}", headers=admin_headers(admin_token))
+
+        wait = _in_thread(delete_group)
+        adder.commit()
+    resp = wait()["value"]
+    assert resp.status_code == 409 and resp.get_json()["code"] == "conflict", resp.get_json()
+    foods = client.get("/api/admin/overview", headers=admin_headers(admin_token)).get_json()["draft"]["foods"]
+    assert any(f["group_id"] == group for f in foods), "食材留著,分組也還在"
