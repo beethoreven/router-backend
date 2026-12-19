@@ -79,7 +79,8 @@ def extract_bearer_token(request) -> str | None:
 
 
 def verify(token: object, client_id: str) -> dict | None:
-    """{"sub": Google account id, "email": lower-case email} for a valid token, else None.
+    """{"sub": Google account id, "email": lower-case email, "iat": when Google issued the token (Unix
+    seconds, or None if it didn't say)} for a valid token, else None.
 
     Raises VerificationUnavailable when Google's keys can't be fetched right now.
     """
@@ -102,4 +103,6 @@ def verify(token: object, client_id: str) -> dict | None:
     sub, email = payload.get("sub"), payload.get("email")
     if not sub or not email:
         return None
-    return {"sub": str(sub), "email": email.lower().strip()}
+    iat = payload.get("iat")
+    return {"sub": str(sub), "email": email.lower().strip(),
+            "iat": iat if isinstance(iat, int) and not isinstance(iat, bool) else None}

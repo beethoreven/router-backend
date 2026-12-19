@@ -22,6 +22,7 @@ memory of the one 512 MB instance all apps run in.
 from __future__ import annotations
 
 import json
+import re
 import threading
 
 from shared import payload
@@ -89,6 +90,30 @@ def for_console(attachment, max_decompressed: int) -> dict | None:
         logs = json.loads(raw.decode("utf-8"), parse_constant=_no_constant)
     except (UnicodeDecodeError, ValueError, RecursionError):
         logs = None
-    if isinstance(logs, dict) and not too_deep(logs):
+    # A lone surrogate ("\ude00", which Dart writes for half an emoji cut off in a log line) parses, but the
+    # answer can't be encoded as UTF-8: jsonify would fail with a 500. Shown as text instead (where the
+    # "\ude00" stays the six characters it was sent as); NUL too, the other character apps refuse to
+    # store. Submitting such a bundle is still accepted: a 400 makes the app delete the report.
+    if isinstance(logs, dict) and not too_deep(logs) and not _has_unstorable(logs):
         return logs
     return {"text": raw.decode("utf-8", errors="replace")}
+
+
+# The same characters as the apps' textutil.UNSTORABLE: NUL and lone surrogates.
+_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
+
+
+def _has_unstorable(value) -> bool:
+    """Whether any key or string in `value` holds NUL or a lone surrogate. Its own stack, no recursion."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if _UNSTORABLE.search(item):
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False

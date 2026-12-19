@@ -153,3 +153,67 @@ def test_an_empty_purpose_or_a_bad_table_name_is_refused():
         PassRevocations(APP_PASS, database=Database("t", url=lambda: ""), secret=lambda: "s", purpose=b"")
     with pytest.raises(ValueError):
         pass_revocations.schema_sql("bad name; DROP")
+
+
+# ── Expired rows go at start-up too; nobody queues behind the database; old Google tokens ──
+
+def test_expired_rows_are_deleted_at_start_even_if_nobody_signs_out_again(empty_database, clock):
+    passes = _passes(empty_database)
+    passes.revoke("old")
+    clock["t"] = T + (APP_PASS.days + 1) * 86400          # past the pass lifetime, and no new revoke
+    restarted = _passes(empty_database)
+    token, _ = restarted.issue("someone", "a@example.com")  # the first signed-in request reads the table
+    assert restarted.verify(token, now=clock["t"]) is not None
+    with psycopg.connect(empty_database) as conn:
+        assert conn.execute("SELECT count(*) FROM app_pass_revocations").fetchone()[0] == 0
+
+
+def test_a_request_arriving_while_the_table_loads_gets_503_at_once(empty_database, monkeypatch):
+    """One request loads; the others don't queue behind it (all apps share 16 threads)."""
+    passes = _passes(empty_database)
+    connection = passes._database.connection
+    loading, go_on = threading.Event(), threading.Event()
+
+    def slow_connection():
+        loading.set()
+        go_on.wait(5)
+        return connection()
+
+    monkeypatch.setattr(passes._database, "connection", slow_connection)
+    token, _ = APP_PASS.issue("s3cret", "sub-1", "a@example.com")
+    first = threading.Thread(target=passes.verify, args=(token,))
+    first.start()
+    assert loading.wait(5)
+    started = time.monotonic()
+    with pytest.raises(RevocationsUnavailable):
+        passes.verify(token)
+    assert time.monotonic() - started < 0.5, "answered at once, not after the load"
+    go_on.set()
+    first.join(5)
+    assert passes.verify(token) is not None
+
+
+def test_sign_in_and_revoke_wait_for_the_lock_only_so_long(empty_database, clock, monkeypatch):
+    passes = _passes(empty_database)
+    passes.issue("sub-1", "a@example.com")                  # loaded
+    monkeypatch.setattr(pass_revocations, "LOCK_WAIT_SECONDS", 0.1)
+    assert passes._lock.acquire()                            # another sign-in stuck on the database
+    try:
+        for call in (lambda: passes.issue("sub-1", "a@example.com"), lambda: passes.revoke("sub-1"),
+                     lambda: passes.renew({"sub": "sub-1", "email": "a@example.com", "iat": int(T)})):
+            started = time.monotonic()
+            with pytest.raises(RevocationsUnavailable):
+                call()
+            assert time.monotonic() - started < 1
+    finally:
+        passes._lock.release()
+
+
+def test_a_google_token_from_before_the_revoke_gets_no_pass(empty_database, clock):
+    passes = _passes(empty_database)
+    passes.revoke("sub-1")                                   # cutoff = int(T)
+    assert passes.issue("sub-1", "a@example.com", google_iat=int(T) - 600) is None
+    assert passes.issue("sub-1", "a@example.com", google_iat=int(T)) is None
+    assert passes.issue("sub-1", "a@example.com", google_iat=int(T) + 5) is not None, "signed in again"
+    assert passes.issue("sub-2", "b@example.com", google_iat=int(T) - 600) is not None, "another account"
+    assert passes.issue("sub-1", "a@example.com") is not None, "no iat known: the pass is still after the cutoff"

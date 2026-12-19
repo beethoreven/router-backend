@@ -91,3 +91,18 @@ def test_the_console_gets_the_bundle_or_a_note():
     assert feedback_logs.for_console(None, LIMIT) is None
     assert feedback_logs.for_console(gzip.compress(APP_LOG_BUNDLE), LIMIT)["logs"][0]["c"] == "auth.signed_in"
     assert feedback_logs.for_console(memoryview(b"not gzip"), LIMIT) == {"text": "（記錄檔解不開）"}
+
+
+# Dart's jsonEncode writes a lone surrogate (half an emoji cut off in a log line) as "\ude00".
+BUNDLE_WITH_LONE_SURROGATE = (b'{"logs": [{"t": "2026-11-11T12:00:00", "lv": "info", "c": "note.saved",'
+                              b' "d": {"title": "\\ude00"}}], "logcat": "", "exit_reasons": [], "native_crash": null}')
+
+
+def test_a_lone_surrogate_is_accepted_and_shown_as_text():
+    """Refusing it would be a 400, and the app deletes a report that gets one."""
+    feedback_logs.check_attachment(gzip.compress(BUNDLE_WITH_LONE_SURROGATE), LIMIT)
+    shown = feedback_logs.for_console(gzip.compress(BUNDLE_WITH_LONE_SURROGATE), LIMIT)
+    assert set(shown) == {"text"} and "\\ude00" in shown["text"]
+    shown["text"].encode("utf-8")  # what jsonify has to do
+    with_nul = b'{"logs": [{"c": "x", "d": "a\\u0000b"}]}'
+    assert set(feedback_logs.for_console(gzip.compress(with_nul), LIMIT)) == {"text"}

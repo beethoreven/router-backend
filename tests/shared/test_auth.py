@@ -146,7 +146,10 @@ def test_unverified_email_is_rejected_and_email_is_lowercased(monkeypatch):
     assert google_auth.verify(GOOD_SHAPE, "cid") is None
     monkeypatch.setattr(id_token, "verify_oauth2_token",
                         lambda *a, **k: {"sub": 1, "email": " A@B.C ", "email_verified": True})
-    assert google_auth.verify(GOOD_SHAPE, "cid") == {"sub": "1", "email": "a@b.c"}
+    assert google_auth.verify(GOOD_SHAPE, "cid") == {"sub": "1", "email": "a@b.c", "iat": None}
+    monkeypatch.setattr(id_token, "verify_oauth2_token",
+                        lambda *a, **k: {"sub": "1", "email": "a@b.c", "email_verified": True, "iat": 1_800_000_000})
+    assert google_auth.verify(GOOD_SHAPE, "cid")["iat"] == 1_800_000_000
 
 
 def test_fetching_googles_keys_has_a_short_timeout(monkeypatch):
