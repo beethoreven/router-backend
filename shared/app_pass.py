@@ -33,7 +33,7 @@ import time
 
 _DAY = 24 * 60 * 60
 _MAX_LEN = 1024
-_PREFIX_SHAPE = re.compile(r"^[a-z]{2,6}[0-9]\.$")
+_PREFIX_SHAPE = re.compile(r"[a-z]{2,6}[0-9]\.")  # fullmatch: "^…$" also takes a trailing "\n"
 # What follows the prefix: base64url body, a dot, base64url signature. Anything else (a non-ASCII
 # character, say) is refused before the signature is compared: hmac.compare_digest raises TypeError
 # on non-ASCII str, which would surface as a 500 instead of a 401.
@@ -57,7 +57,7 @@ class AppPass:
     """
 
     def __init__(self, *, prefix: str, purpose: bytes, days: int = 180, renew_days: int = 30):
-        if not _PREFIX_SHAPE.match(prefix):
+        if not _PREFIX_SHAPE.fullmatch(prefix):
             raise ValueError("prefix must look like 'abc1.' (lowercase letters, a digit, a dot)")
         if not purpose:
             raise ValueError("purpose must be a non-empty byte string unique to this app and use")

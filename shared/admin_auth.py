@@ -56,9 +56,10 @@ from shared.google_auth import extract_bearer_token
 
 _RANDOM_HEX = 40
 _TAG_HEX = 24
-_TOKEN_SHAPE = re.compile(r"^[0-9a-f]{%d}$" % (_RANDOM_HEX + _TAG_HEX))
-_TABLE_NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
-_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+# Every shape below is used with fullmatch: "^…$" also accepts a trailing line break.
+_TOKEN_SHAPE = re.compile(r"[0-9a-f]{%d}" % (_RANDOM_HEX + _TAG_HEX))
+_TABLE_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
+_EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 
 NO_TOKEN = ({"error": "未提供登入憑證", "code": "no_token"}, 401)
 BAD_TOKEN = ({"error": "登入憑證無效或已過期", "code": "bad_token"}, 401)
@@ -70,12 +71,12 @@ def normalize_email(email: object) -> str | None:
     if not isinstance(email, str):
         return None
     email = email.strip().lower()
-    return email if _EMAIL.match(email) and len(email) <= 254 else None
+    return email if _EMAIL.fullmatch(email) and len(email) <= 254 else None
 
 
 def _table(name: str) -> str:
     # Table names go into SQL text (they can't be parameters), so only fixed, plain names are allowed.
-    if not _TABLE_NAME.match(name):
+    if not _TABLE_NAME.fullmatch(name):
         raise ValueError(f"bad table name: {name!r}")
     return name
 
@@ -145,7 +146,7 @@ class AdminSessions:
 
     def looks_valid(self, token: object) -> bool:
         """Right shape and right tag. **Touches no database.**"""
-        if not self.enabled() or not isinstance(token, str) or not _TOKEN_SHAPE.match(token):
+        if not self.enabled() or not isinstance(token, str) or not _TOKEN_SHAPE.fullmatch(token):
             return False
         return hmac.compare_digest(self._tag(token[:_RANDOM_HEX]), token[_RANDOM_HEX:])
 

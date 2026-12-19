@@ -42,7 +42,7 @@ log = logging.getLogger(__name__)
 CLOCK_SKEW_SECONDS = 10
 FETCH_TIMEOUT_SECONDS = 10
 MAX_ID_TOKEN_LENGTH = 8192
-_JWT_SHAPE = re.compile(r"^[A-Za-z0-9_=-]+\.[A-Za-z0-9_=-]+\.[A-Za-z0-9_=-]+$")
+_JWT_SHAPE = re.compile(r"[A-Za-z0-9_=-]+\.[A-Za-z0-9_=-]+\.[A-Za-z0-9_=-]+")  # fullmatch: "^…$" also takes a trailing "\n"
 
 
 class VerificationUnavailable(Exception):
@@ -85,7 +85,7 @@ def verify(token: object, client_id: str) -> dict | None:
     """
     if not isinstance(token, str) or not token or not client_id:
         return None
-    if len(token) > MAX_ID_TOKEN_LENGTH or not _JWT_SHAPE.match(token) or not _has_kid(token):
+    if len(token) > MAX_ID_TOKEN_LENGTH or not _JWT_SHAPE.fullmatch(token) or not _has_kid(token):
         return None
     try:
         payload = google_id_token.verify_oauth2_token(

@@ -45,7 +45,7 @@ from shared.database import Database
 
 log = logging.getLogger(__name__)
 
-_TABLE_NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+_TABLE_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")  # fullmatch: "^…$" also takes a trailing "\n"
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _MAX_TARGET = 200
 _MAX_ACTOR = 254
@@ -54,7 +54,7 @@ _MAX_ACTION = 100
 
 def _table(name: str) -> str:
     # Table names go into SQL text (they can't be parameters), so only fixed, plain names are allowed.
-    if not _TABLE_NAME.match(name):
+    if not _TABLE_NAME.fullmatch(name):
         raise ValueError(f"bad table name: {name!r}")
     return name
 

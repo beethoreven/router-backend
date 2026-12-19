@@ -51,7 +51,7 @@ from shared.database import Database
 log = logging.getLogger(__name__)
 
 _DAY = 24 * 60 * 60
-_TABLE_NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+_TABLE_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")  # fullmatch: "^…$" also takes a trailing "\n"
 # After a failed read, signed-in requests answer 503 at once for this long instead of each dialling the
 # database again.
 LOAD_RETRY_SECONDS = 5
@@ -62,7 +62,7 @@ class RevocationsUnavailable(Exception):
 
 
 def _table(name: str) -> str:
-    if not _TABLE_NAME.match(name):
+    if not _TABLE_NAME.fullmatch(name):
         raise ValueError(f"bad table name: {name!r}")
     return name
 
