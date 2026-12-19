@@ -13,14 +13,13 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
 
 from flask import jsonify
 
 from router.settings import AppSettings
 from shared.flask_app import allow_cors, new_app
 
-from . import admin_routes, config, db, routes
+from . import admin_routes, config, routes
 from .state import family
 
 log = logging.getLogger(__name__)
@@ -47,13 +46,13 @@ def create_app(settings: AppSettings):
         """記憶體副本載入了沒(部署後確認用)。
 
         ★ 不需要登入,所以**不碰資料庫**:否則任何人一直打,就能讓 Neon 一直醒著。
+        ★ 也不回任何時間:這個 App 只在有新的位置點或登入時連資料庫,最後連線的時間就等於家人最後一次
+          移動的時間。
         """
-        last = db.database.last_ok
         return jsonify({
             "ok": family.loaded,
             "members_loaded": family.loaded,
             "database_configured": bool(config.get().database_url),
-            "database_last_ok": datetime.fromtimestamp(last, timezone.utc).isoformat() if last else None,
         }), 200 if family.loaded else 503
 
     if cfg.start_cache_loader:

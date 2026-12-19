@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 
 import pytest
@@ -45,7 +46,8 @@ def test_ready_after_cache_loads(client, db):
     assert client.get("/ready").status_code == 503
     cache.public.reload()
     resp = client.get("/ready")
-    assert resp.status_code == 200 and resp.get_json()["database_last_ok"] is not None
+    assert resp.status_code == 200 and resp.get_json()["cache"]["loaded"] is True
+    assert not re.search(r'"\w*(_at|last_ok)"\s*:', resp.get_data(as_text=True))  # no times in a public answer
 
 
 def test_no_health_of_its_own(client):

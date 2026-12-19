@@ -75,7 +75,8 @@ class Database:
         self._slots = threading.BoundedSemaphore(max_connections)
         self._schema_mutex = threading.Lock()
         self._schema_done = schema is None
-        # Last successful connection (Unix seconds): /ready-style reports read this instead of connecting.
+        # Last successful connection (Unix seconds), for diagnostics inside the process. ★ Never in an
+        # answer that needs no sign-in: it tells an outsider when someone used the app.
         self.last_ok: float | None = None
 
     def configured(self) -> bool:

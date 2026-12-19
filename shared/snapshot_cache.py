@@ -108,3 +108,14 @@ class SnapshotCache:
         self._snapshot = None
         self._last_attempt = 0.0
         self._loader_started = False
+
+
+def public_status(status: dict) -> dict:
+    """A cache status for a route anyone can call (/ready): the same, without any time.
+
+    ★ No times in an answer that needs no sign-in. The cache loads when the process wakes, and the
+      process wakes on someone's request, so even loaded_at tells an outsider when somebody used one of
+      the apps; a database connection time is worse (find-my-family connects only when a location
+      arrives). The admin console gets the full status behind its sign-in.
+    """
+    return {k: v for k, v in status.items() if not k.endswith("_at")}
