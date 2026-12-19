@@ -6,6 +6,8 @@
 
     # in a route, when the target isn't in the URL (e.g. an email in the body):
     g.audit_target = email
+    # in a read route whose reading should leave a trace (e.g. opening one user's report):
+    g.audit_read = True
 
 What a row holds: time, actor (the admin's email, or the signed-in non-admin who was turned away), action
 (the route's endpoint name, e.g. "diary_admin.delete_font"), target (the URL's ids, or g.audit_target), and
@@ -14,6 +16,9 @@ content, tokens or IPs.
 
 What gets recorded, by the blueprint hook:
 - every POST/PUT/PATCH/DELETE on the blueprint, whatever its outcome;
+- a read whose route sets g.audit_read (reading personal data, such as one feedback report: someone
+  holding a stolen admin session could otherwise read everything without a trace). Opt-in per route,
+  so ordinary page loads don't fill the table;
 - any request turned away with 403 (a signed-in account that isn't an admin, or a login by a non-admin).
 - only when there is an actor: g.admin_email, or g.audit_actor set by the app. A request with no identity
   (no session, a bad token, a malformed login, logout without a token) is never recorded, whatever its
@@ -117,7 +122,7 @@ class AuditLog:
 
     def _after_request(self, response):
         status = response.status_code
-        if request.method not in _WRITE_METHODS and status != 403:
+        if request.method not in _WRITE_METHODS and status != 403 and not getattr(g, "audit_read", False):
             return response
         actor = getattr(g, "admin_email", None) or getattr(g, "audit_actor", None)
         if not actor:

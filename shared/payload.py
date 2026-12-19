@@ -56,8 +56,9 @@ def decode_json(raw: bytes, gzipped: bool, max_decompressed: int | None = None):
     try:
         return json.loads(raw.decode("utf-8"))
     # RecursionError:巢狀太深的 JSON(例如幾十萬層的 [[[…]]])會讓解析器用完堆疊。
+    # ValueError:除了 JSONDecodeError(它是 ValueError 的一種),超過 4300 位數的整數也丟 ValueError。
     # 不接住的話每個讀 JSON 的端點都會回 500,而且不需要任何憑證就能觸發。
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise PayloadError("內容不是正確的 JSON") from exc
 
 

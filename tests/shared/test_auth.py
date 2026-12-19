@@ -54,6 +54,21 @@ def test_pass_expiry_renewal_and_tampering():
     assert ALL_MO_DIARY.verify("k", "eyJhbGciOiJSUzI1NiIsImtpZCI6IngifQ.eyJ9.sig") is None  # a raw Google ID token
 
 
+@pytest.mark.parametrize("rest", [
+    "{body}.{sig}é",            # non-ASCII in the signature: compare_digest used to raise TypeError
+    "{body}é.{sig}",            # non-ASCII in the body
+    "{body}.{sig}.extra",       # a second dot
+    "{body}.",                  # empty signature
+    ".{sig}",                   # empty body
+    "{body}.{sig} ",            # trailing space
+    "{body}=.{sig}",            # padding is never issued
+])
+def test_malformed_pass_is_just_none_never_an_exception(rest):
+    token, _ = ALL_MO_DIARY.issue("k", "1", "a@b.c", now=1_000_000)
+    body, sig = token[len("amd1."):].split(".")
+    assert ALL_MO_DIARY.verify("k", "amd1." + rest.format(body=body, sig=sig), now=1_000_010) is None
+
+
 def test_pass_needs_a_secret_and_a_sane_format():
     with pytest.raises(ValueError):
         ALL_MO_DIARY.issue("", "1", "a@b.c")
