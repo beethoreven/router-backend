@@ -85,3 +85,13 @@ def test_a_database_that_cannot_be_read_is_503_not_401(client, monkeypatch):
     monkeypatch.setattr(db.database, "connection", down)
     resp = _check(client, headers)
     assert resp.status_code == 503 and resp.get_json()["code"] in ("auth_unavailable", "db_unavailable")
+
+
+def test_revoking_is_capped_per_account_per_day(client):
+    from apps.all_know_note import routes
+
+    for _ in range(routes.REVOKE_ATTEMPTS_PER_DAY):
+        assert client.post(f"{P}/session/revoke-all", headers=_sign_in(client)).status_code == 200
+    resp = client.post(f"{P}/session/revoke-all", headers=_sign_in(client))
+    assert resp.status_code == 429 and resp.get_json()["code"] == "daily_limit"
+    assert client.post(f"{P}/session/revoke-all", headers=_sign_in(client, "u2")).status_code == 200
