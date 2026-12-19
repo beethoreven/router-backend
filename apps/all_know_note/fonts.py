@@ -109,12 +109,16 @@ def set_file(cur, font_id: int, info: dict) -> bool:
 
 
 def delete(cur, font_id: int) -> None:
-    font = get(cur, font_id)
-    if font is None:
+    """One statement, so a publish can't slip in between "is it published?" and the delete. A publish
+    that is running holds the font's row (publish() locks what it lists): the delete waits for it,
+    then sees published = true and deletes nothing."""
+    cur.execute("DELETE FROM fonts WHERE id = %s AND NOT published", (font_id,))
+    if cur.rowcount == 1:
+        return
+    # Nothing deleted: only now ask why, for the message.
+    if get(cur, font_id) is None:
         raise FontError("找不到這個字體")
-    if font["published"]:
-        raise FontError("發布過的字體不能刪除，只能停用（手機上可能有筆記用了它）")
-    cur.execute("DELETE FROM fonts WHERE id = %s", (font_id,))
+    raise FontError("發布過的字體不能刪除，只能停用（手機上可能有筆記用了它）")
 
 
 def latest_release(cur) -> dict | None:
@@ -129,7 +133,11 @@ def publish(cur, by: str) -> dict:
 
     The app reads the keys it knows from each font and ignores the rest, so a key can be added here
     without breaking installed versions; a key that is already published keeps its name and meaning."""
-    fonts = [f for f in list_drafts(cur) if f["download_url"]]
+    # FOR UPDATE: the listed fonts stay as read until this transaction ends. A delete that commits between
+    # this read and the UPDATE below would otherwise leave the new release listing a font that no
+    # longer exists; a delete that got there first has removed its row, which this read then skips.
+    cur.execute(f"SELECT {', '.join(_COLUMNS)} FROM fonts WHERE download_url <> '' ORDER BY sort, id FOR UPDATE")
+    fonts = [_row(r) for r in cur.fetchall()]
     if not fonts:
         raise FontError("還沒有任何上傳了檔案的字體")
     content = {"fonts": [

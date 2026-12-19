@@ -11,6 +11,7 @@ import base64
 import binascii
 import json
 import re
+import threading
 
 from flask import Blueprint, jsonify, request
 from psycopg.types.json import Jsonb
@@ -41,6 +42,12 @@ FEEDBACK_ATTEMPTS_PER_DAY = 20
 
 check_quota = DailyCounter(lambda: config.get().daily_check_limit)
 feedback_attempts = DailyCounter(lambda: FEEDBACK_ATTEMPTS_PER_DAY)
+
+# Decompressing and parsing a log bundle (up to 4 MiB of JSON, which can be over a million objects) is
+# the costliest thing an ordinary signed-in account can make the server do: only one runs at a time,
+# so many accounts at once can't take every thread and the memory of the whole process (all apps).
+_attachment_parsing = threading.BoundedSemaphore(1)
+ATTACHMENT_WAIT_SECONDS = 30
 
 PLATFORMS = ("android", "ios")
 _UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
@@ -151,6 +158,43 @@ def _short_text(body: dict, key: str, max_len: int) -> str:
     return value.strip()
 
 
+def _no_constant(name: str):
+    raise ValueError(f"{name} is not JSON")
+
+
+def _check_log_bundle(raw: bytes) -> None:
+    """The decompressed attachment must be what the app builds (feedback_service.dart _logBundle):
+    a JSON object whose "logs" is a list of objects. Anything else would be stored and then fail to
+    open in the admin console (a 500 for nesting too deep to parse, a broken page for a wrong shape).
+    The other keys (logcat, exit_reasons, native_crash) are shown as they are, so they aren't checked.
+
+    ★ The app deletes a queued report that gets a 400, so this must never refuse what the app sends."""
+    try:
+        bundle = json.loads(raw.decode("utf-8"), parse_constant=_no_constant)
+    # RecursionError: nesting hundreds of thousands deep (a few hundred bytes once gzipped).
+    # ValueError covers bad JSON, NaN/Infinity (Dart's jsonEncode never writes them) and integers past
+    # Python's 4300-digit limit.
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise payload.PayloadError("記錄檔的格式不對") from exc
+    logs = bundle.get("logs") if isinstance(bundle, dict) else None
+    if (not isinstance(logs, list) or not all(isinstance(line, dict) for line in logs)
+            or textutil.too_deep(bundle)):
+        raise payload.PayloadError("記錄檔的格式不對")
+
+
+def _check_attachment(attachment: bytes | None) -> None:
+    """Decompresses and checks the log bundle, one at a time (_attachment_parsing)."""
+    if attachment is None:
+        return
+    if not _attachment_parsing.acquire(timeout=ATTACHMENT_WAIT_SECONDS):
+        # 503, not 400: the app keeps the report queued and sends it again later.
+        raise payload.PayloadError("暫時無法處理，請稍後再試", 503, "busy")
+    try:
+        _check_log_bundle(payload.gunzip_limited(attachment, ATTACHMENT_MAX_DECOMPRESSED))
+    finally:
+        _attachment_parsing.release()
+
+
 def _parse_feedback(body) -> dict:
     if not isinstance(body, dict):
         raise payload.PayloadError("內容格式不對")
@@ -174,7 +218,9 @@ def _parse_feedback(body) -> dict:
     if parse_version(body.get("app_version")) is None:
         raise payload.PayloadError("App 版本的格式不對")
     snapshot = body.get("snapshot")
-    if not isinstance(snapshot, dict) or len(json.dumps(snapshot, ensure_ascii=False).encode()) > SNAPSHOT_MAX_BYTES:
+    # The depth first: json.dumps itself fails on nesting deep enough (textutil.MAX_JSON_DEPTH).
+    if (not isinstance(snapshot, dict) or textutil.too_deep(snapshot)
+            or len(json.dumps(snapshot, ensure_ascii=False).encode()) > SNAPSHOT_MAX_BYTES):
         raise payload.PayloadError("快照的格式不對或太大")
 
     attachment = None
@@ -190,7 +236,7 @@ def _parse_feedback(body) -> dict:
             raise payload.PayloadError("記錄檔的格式不對") from exc
         if len(attachment) > ATTACHMENT_MAX_COMPRESSED:
             raise payload.PayloadError("記錄檔太大", 413, "too_large")
-        payload.gunzip_limited(attachment, ATTACHMENT_MAX_DECOMPRESSED)
+        # Its content is checked by _check_attachment, after the attempt has been counted.
 
     return {
         "id": fid,
@@ -227,9 +273,15 @@ def submit_feedback():
     except payload.PayloadError as exc:
         return _error(exc.status, exc.code, str(exc))
 
+    # Counted before the attachment is decompressed and parsed, so a bundle that fails the check still
+    # uses one of the day's attempts: the parse is the costly part, and it must stay capped per account.
     if not feedback_attempts.try_take(claims["sub"]):
         rejections.note("feedback attempts")
         return _error(429, "daily_limit", "今天的意見回饋已達上限，明天會自動恢復")
+    try:
+        _check_attachment(row["attachment"])
+    except payload.PayloadError as exc:
+        return _error(exc.status, exc.code, str(exc))
     email = claims["email"]
     dropped = False
     with db.connection() as conn:

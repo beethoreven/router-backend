@@ -33,6 +33,8 @@ class NoteConfig:
     feedback_retention_days: int = 90
     feedback_table_limit_mb: int = 150
     session_idle_days: int = 90
+    # Admin sessions also end this many days after sign-in, however active (shared.admin_auth max_days).
+    session_max_days: int = 180
     auth_cache_ttl_seconds: int = 30
     # Tests turn the background cache loader off.
     start_cache_loader: bool = True
@@ -56,6 +58,7 @@ class NoteConfig:
             feedback_retention_days=s.int("FEEDBACK_RETENTION_DAYS", 90),
             feedback_table_limit_mb=s.int("FEEDBACK_TABLE_LIMIT_MB", 150),
             session_idle_days=s.int("SESSION_IDLE_DAYS", 90),
+            session_max_days=s.int("SESSION_MAX_DAYS", 180),
             auth_cache_ttl_seconds=s.int("AUTH_CACHE_TTL_SECONDS", 30),
             start_cache_loader=s.text("START_CACHE_LOADER", "1") != "0",
         )
