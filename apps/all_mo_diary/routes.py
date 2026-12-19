@@ -60,7 +60,8 @@ convert_quota = DailyCounter(lambda: config.get().convert_daily_limit)
 _convert_slot = threading.BoundedSemaphore(1)
 
 PLATFORMS = ("android", "ios")
-_UUID4 = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+# fullmatch, not "^…$": that also accepts a trailing line break.
+_UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
 
 def _error(status: int, code: str, message: str):
@@ -191,7 +192,7 @@ def _parse_feedback(body) -> dict:
     if textutil.contains(body, textutil.UNSTORABLE):
         raise payload.PayloadError("內容有無法處理的字元，請刪掉特殊符號後再送出")
     fid = body.get("id")
-    if not isinstance(fid, str) or not _UUID4.match(fid):
+    if not isinstance(fid, str) or not _UUID4.fullmatch(fid):
         raise payload.PayloadError("意見回饋編號的格式不對")
     kind = body.get("kind")
     if kind not in feedback_db.KINDS:
@@ -202,7 +203,7 @@ def _parse_feedback(body) -> dict:
     if graphemes(description) > DESCRIPTION_MAX_CHARS:
         raise payload.PayloadError(f"描述最多 {DESCRIPTION_MAX_CHARS} 字")
     install_id = body.get("install_id")
-    if not isinstance(install_id, str) or not _UUID4.match(install_id):
+    if not isinstance(install_id, str) or not _UUID4.fullmatch(install_id):
         raise payload.PayloadError("安裝 ID 的格式不對")
     if parse_version(body.get("app_version")) is None:
         raise payload.PayloadError("App 版本的格式不對")

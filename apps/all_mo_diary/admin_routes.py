@@ -12,7 +12,7 @@ from shared import feedback_logs, google_auth, payload
 from shared.admin_auth import normalize_email
 from shared.quota import DailyCounter
 
-from . import app_config, cache, config, db, fonts, github_release
+from . import app_config, cache, config, db, fonts, github_release, textutil
 from . import feedback as feedback_db
 from .auth import admin, audit, rejections
 
@@ -35,6 +35,9 @@ def _body() -> dict:
     data = payload.read_json(request, ADMIN_MAX_BODY)
     if not isinstance(data, dict):
         raise payload.PayloadError("內容格式不對")
+    # Postgres takes neither NUL nor a lone surrogate: refused here, not as a 500 at the write.
+    if textutil.contains(data, textutil.UNSTORABLE):
+        raise payload.PayloadError("內容有無法處理的字元，請刪掉特殊符號後再送出")
     return data
 
 
@@ -48,7 +51,9 @@ def _reload_cache() -> bool:
     try:
         cache.public.reload()
         return True
-    except Exception:  # noqa: BLE001 — already written; the background loader or "reload" fixes it later
+    except Exception:  # noqa: BLE001 — the write is done, so this must not look like a failed write
+        # The old copy stays until someone presses "reload" or the service restarts: every caller
+        # reports it (cache_reloaded) so the console can say so.
         return False
 
 
@@ -100,6 +105,24 @@ def logout():
                 admin.sessions.delete(cur, token)
     admin.forget(token)
     return jsonify({"ok": True})
+
+
+@bp.post("/logout-all")
+@require_admin
+def logout_all():
+    """Signs this admin out of the console in every browser, this one included (a lost device, a
+    session that may have leaked)."""
+    email = g.admin_email
+
+    def _logout_all(cur):
+        admin.sessions.delete_for_email(cur, email)
+        return cur.rowcount
+
+    count = _edit(_logout_all)
+    # After the transaction: cleared any earlier, another request could put a session that is about
+    # to be deleted back into the cache.
+    admin.forget_all()
+    return jsonify({"ok": True, "sessions": count})
 
 
 @bp.get("/me")
@@ -213,8 +236,8 @@ def get_app_config():
 @require_admin
 def put_app_config():
     _edit(app_config.update, _body(), g.admin_email)
-    _reload_cache()
-    return jsonify(_edit(app_config.get))
+    reloaded = _reload_cache()
+    return jsonify({**_edit(app_config.get), "cache_reloaded": reloaded})
 
 
 # ── Feedback ──────────────────────────────────────────────────
@@ -223,6 +246,8 @@ def put_app_config():
 @require_admin
 def list_feedback():
     filters = {k: request.args.get(k, "").strip() for k in ("kind", "status", "app_version", "device_model")}
+    if textutil.contains(filters, textutil.UNSTORABLE):
+        return _error(400, "invalid", "篩選條件有無法處理的字元")
     try:
         page = max(int(request.args.get("page", "1")), 1)
     except ValueError:
@@ -306,7 +331,7 @@ def add_admin():
 @require_admin
 def remove_admin(email: str):
     email = normalize_email(email)
-    if email is None:
+    if email is None or textutil.UNSTORABLE.search(email):
         return _error(400, "invalid", "Email 格式不對")
     if email == config.get().first_admin_email:
         return _error(400, "invalid", "第一位管理員由環境變數設定，不能在這裡移除")

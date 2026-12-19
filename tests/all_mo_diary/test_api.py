@@ -653,3 +653,23 @@ def test_system_page_sees_a_stale_app_config_in_the_cache(diary, monkeypatch):
     monkeypatch.setattr(cache.public, "reload", reload)
     assert diary.post(f"{ADMIN}/cache/reload", headers=admin).status_code == 200
     assert diary.get(f"{ADMIN}/overview", headers=admin).get_json()["cache_consistent"] is True
+
+
+def test_a_failed_cache_reload_is_reported_not_taken_for_a_failed_save(diary, monkeypatch):
+    from apps.all_mo_diary import cache
+
+    admin = admin_headers(diary)
+    assert diary.put(f"{ADMIN}/app-config", json={"announcement": "一"}, headers=admin).get_json()["cache_reloaded"] is True
+    reload = cache.public.reload
+
+    def down():
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(cache.public, "reload", down)
+    saved = diary.put(f"{ADMIN}/app-config", json={"announcement": "二"}, headers=admin)
+    assert saved.status_code == 200
+    assert saved.get_json()["announcement"] == "二" and saved.get_json()["cache_reloaded"] is False
+    assert _check(diary).get_json()["announcement"] == "一", "the old copy is still served"
+    monkeypatch.setattr(cache.public, "reload", reload)
+    assert diary.post(f"{ADMIN}/cache/reload", headers=admin).status_code == 200
+    assert _check(diary).get_json()["announcement"] == "二"
