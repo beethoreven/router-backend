@@ -182,3 +182,175 @@ def test_attempts_are_capped_in_memory_before_the_database(client, db, monkeypat
 
     monkeypatch.setattr(app_db.database, "connection", boom)
     assert client.post("/api/v1/feedback", json=_feedback(), headers=pass_headers()).status_code == 429
+
+
+# ── 記錄檔的形狀、巢狀深度、檢查的順序、資料量 ──
+
+def _gz64(raw: bytes) -> str:
+    return base64.b64encode(gzip.compress(raw)).decode()
+
+
+# App 送的記錄檔(feedback_service.dart 的 _logBundle;第一版起就是這個形狀)。
+APP_LOG_BUNDLE = (b'{"logs": [{"t": "2026-10-23T08:00:00", "lv": "info", "c": "auth.signed_in"}],'
+                  b' "logcat": "", "exit_reasons": [], "native_crash": null}')
+
+
+def _nested(depth: int):
+    value: list = []
+    for _ in range(depth - 1):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize("depth", [33, 10_000])
+def test_snapshot_nested_too_deep_is_400(client, db, depth):
+    """一萬層放得進 64 KB,以前會存下來,後台的 JSON.stringify 打不開;超過 json.dumps 的上限時送出本身就是 500。"""
+    resp = client.post("/api/v1/feedback", json=_feedback(snapshot={"babies": 1, "x": _nested(depth - 1)}),
+                       headers=pass_headers())
+    assert resp.status_code == 400 and resp.get_json()["code"] == "bad_request"
+
+
+def test_snapshot_nested_like_the_app_is_fine(client, db):
+    snapshot = {"babies": 1, "records": 12, "state": {"battery": 80}, "cloud": {"last": {"ok": True}},
+                "x": _nested(31)}
+    assert client.post("/api/v1/feedback", json=_feedback(snapshot=snapshot), headers=pass_headers()).status_code == 201
+
+
+def test_attachment_is_what_the_app_builds(client, db):
+    resp = client.post("/api/v1/feedback", json=_feedback(kind="problem", attachment=_gz64(APP_LOG_BUNDLE)),
+                       headers=pass_headers())
+    assert resp.status_code == 201
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"logs": [null]}',
+    b'{"logs": "x"}',
+    b'{"logs": [1, {"c": "a"}]}',
+    b'{"lines": []}',
+    b'[]',
+    b'"logs"',
+    b'not json',
+    b'\xff\xfe',
+    b"[" * 200_000 + b"]" * 200_000,  # 只會丟 RecursionError
+    # 解析得了,但 json.dumps(後台的回應)比 json.loads 先放棄
+    b'{"logs": [{"a": ' + b"[" * 60_000 + b"]" * 60_000 + b"}]}",
+    b'{"logs": [], "exit_reasons": ' + b"[" * 40 + b"]" * 40 + b"}",
+    # jsonify 寫出來的 NaN、Infinity 瀏覽器解析不了;Dart 也不會送。
+    b'{"logs": [{"a": NaN}]}',
+    b'{"logs": [{"a": -Infinity}]}',
+    # 超過 Python 4300 位數的上限,json.loads 丟的是一般的 ValueError。
+    b'{"logs": [{"a": ' + b"1" * 5000 + b"}]}",
+])
+def test_attachment_the_console_could_not_show_is_400(client, db, raw):
+    resp = client.post("/api/v1/feedback", json=_feedback(kind="problem", attachment=_gz64(raw)),
+                       headers=pass_headers("u-bad"))
+    assert resp.status_code == 400 and resp.get_json()["code"] == "bad_request"
+
+
+def _store_report(raw: bytes = b"", email="mom@example.com", attachment: bytes | None = None) -> str:
+    from apps.mama_fufood import db as app_db
+
+    fid = str(uuid.uuid4())
+    data = attachment if attachment is not None else gzip.compress(raw)
+    with app_db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO feedback (id, email, kind, description, device_time, install_id, app_version,"
+                " build_number, device_model, os_version, snapshot, attachment, attachment_bytes)"
+                " VALUES (%s, %s, 'problem', 'x', 'x', 'x', '1.0.0', '1', 'm', 'o', '{}', %s, %s)",
+                (fid, email, data, len(data)))
+    return fid
+
+
+@pytest.mark.parametrize("raw, shown", [
+    (b"[" * 200_000 + b"]" * 200_000, "text"),   # 以前是 500:json.loads 丟 RecursionError
+    (b'{"logs": [{"a": ' + b"[" * 60_000 + b"]" * 60_000 + b"}]}", "text"),  # 也是 500:jsonify 放棄
+    (b'[1, 2]', "text"),                          # 是 JSON 但不是物件
+    (b'{"logs": [{"a": ' + b"1" * 5000 + b"}]}", "text"),  # 超過 4300 位數的 ValueError
+    (b'{"logs": [{"a": NaN}]}', "text"),          # jsonify 會寫出 NaN,瀏覽器解析不了
+    (b'{"logs": "x"}', "dict"),                   # 物件照原樣給,後台自己處理
+])
+def test_admin_can_open_a_report_stored_before_the_submit_check(client, admin_token, raw, shown):
+    """資料表裡已經有的意見回饋從沒檢查過:每一則都要打得開,才刪得掉。"""
+    fid = _store_report(raw)
+    h = admin_headers(admin_token)
+    resp = client.get(f"/api/admin/feedback/{fid}", headers=h)
+    assert resp.status_code == 200
+    # 跟瀏覽器一樣嚴格解析:不能有 NaN、Infinity。
+    json.loads(resp.get_data(as_text=True), parse_constant=lambda name: pytest.fail(f"回應裡有 {name}"))
+    logs = resp.get_json()["logs"]
+    if shown == "text":
+        assert set(logs) == {"text"} and logs["text"].startswith(raw[:5].decode())
+    else:
+        assert logs == {"logs": "x"}
+    assert client.delete(f"/api/admin/feedback/{fid}", headers=h).status_code == 200
+
+
+def test_limit_counts_the_data_so_deleting_frees_room(client, db, monkeypatch):
+    """刪資料後表格檔案不會變小(要 VACUUM FULL),所以上限看的是資料本身:刪掉之後又收附件。"""
+    import os
+
+    from apps.mama_fufood import db as app_db
+    from apps.mama_fufood import feedback
+
+    client.get("/ready")  # 先讓 app 載入(設定在載入時才設好)
+    monkeypatch.setattr(config, "_current", dataclasses.replace(config.get(), feedback_table_limit_mb=1))
+    _store_report(email="old@example.com", attachment=os.urandom(1024 * 1024))  # 壓不小的 1 MiB
+    with app_db.connection() as conn:
+        with conn.cursor() as cur:
+            assert feedback.over_limit(cur)
+    log = _gz64(APP_LOG_BUNDLE)
+    full = client.post("/api/v1/feedback", json=_feedback(kind="problem", attachment=log), headers=pass_headers("a"))
+    assert full.status_code == 201 and full.get_json()["attachment_dropped"] is True
+
+    with app_db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM feedback WHERE email = 'old@example.com'")
+    resp = client.post("/api/v1/feedback", json=_feedback(kind="problem", attachment=log), headers=pass_headers("b"))
+    assert resp.status_code == 201 and resp.get_json()["attachment_dropped"] is False
+
+
+def test_snapshots_count_toward_the_limit(client, admin_token):
+    from apps.mama_fufood import db as app_db
+    from apps.mama_fufood import feedback
+
+    with app_db.connection() as conn:
+        with conn.cursor() as cur:
+            empty = feedback.data_bytes(cur)
+    big = {"babies": 1, "pad": "".join(uuid.uuid4().hex for _ in range(500))}  # 幾乎壓不小
+    assert client.post("/api/v1/feedback", json=_feedback(snapshot=big), headers=pass_headers()).status_code == 201
+    with app_db.connection() as conn:
+        with conn.cursor() as cur:
+            assert feedback.data_bytes(cur) - empty > 5000
+    assert client.get("/api/admin/overview", headers=admin_headers(admin_token)).get_json()["feedback_table_mb"] >= 0
+
+
+def test_attachment_is_checked_after_the_attempt_is_counted(client, db):
+    """解壓、走過記錄檔是最花資源的部分:沒通過檢查的也算一次嘗試。"""
+    from apps.mama_fufood import routes
+
+    bad = _gz64(b'{"logs": [null]}')
+    for _ in range(routes.FEEDBACK_ATTEMPTS_PER_DAY):
+        resp = client.post("/api/v1/feedback", json=_feedback(kind="problem", attachment=bad),
+                           headers=pass_headers("u-many"))
+        assert resp.status_code == 400
+    resp = client.post("/api/v1/feedback", json=_feedback(kind="problem", attachment=_gz64(APP_LOG_BUNDLE)),
+                       headers=pass_headers("u-many"))
+    assert resp.status_code == 429
+
+
+def test_attachment_waits_its_turn_and_is_503_when_it_can_t(client, db, monkeypatch):
+    """整個行程同時只解析一份,不論送到哪個 App(這裡是別的 App 佔著);回 503(不是 400),App 會留著重送。"""
+    from shared import feedback_logs
+
+    monkeypatch.setattr(feedback_logs, "WAIT_SECONDS", 0.05)
+    assert feedback_logs._parsing.acquire(timeout=1)
+    try:
+        resp = client.post("/api/v1/feedback", json=_feedback(kind="problem", attachment=_gz64(APP_LOG_BUNDLE)),
+                           headers=pass_headers("u-busy"))
+    finally:
+        feedback_logs._parsing.release()
+    assert resp.status_code == 503 and resp.get_json()["code"] == "busy"
+    resp = client.post("/api/v1/feedback", json=_feedback(kind="problem", attachment=_gz64(APP_LOG_BUNDLE)),
+                       headers=pass_headers("u-busy"))
+    assert resp.status_code == 201

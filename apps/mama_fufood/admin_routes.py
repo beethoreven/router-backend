@@ -9,11 +9,9 @@
 
 from __future__ import annotations
 
-import json
-
 from flask import Blueprint, g, jsonify, request
 
-from shared import google_auth, payload
+from shared import feedback_logs, google_auth, payload
 from shared.admin_auth import normalize_email
 from shared.quota import DailyCounter
 
@@ -137,14 +135,19 @@ def overview():
                     "has_changes": datasets.has_changes(cur, name),
                     "history": datasets.history(cur, name),
                 }
-            fb_bytes = feedback_db.table_bytes(cur)
+            config_row = app_config.get(cur)
+            fb_bytes = feedback_db.data_bytes(cur)
     cache_status = cache.status()
     db_versions = {name: info["version"] for name, info in releases.items()}
     return jsonify({
         "draft": draft,
         "releases": releases,
+        "app_config_updated_at": config_row["updated_at"],
         "cache": cache_status,
-        "cache_consistent": cache_status["loaded"] and cache_status["datasets"] == {k: v for k, v in db_versions.items() if v},
+        # 快取的兩半都要比:發布資料集與儲存 App 版本設定各自會重新載入快取,任何一次都可能失敗。
+        "cache_consistent": (cache_status["loaded"]
+                             and cache_status["datasets"] == {k: v for k, v in db_versions.items() if v}
+                             and cache_status["app_config_updated_at"] == config_row["updated_at"]),
         "feedback_table_mb": round(fb_bytes / 1024 / 1024, 2),
         "feedback_table_limit_mb": config.get().feedback_table_limit_mb,
     })
@@ -306,22 +309,16 @@ def list_feedback():
 @bp.get("/feedback/<uuid:feedback_id>")
 @require_admin
 def get_feedback(feedback_id):
+    # 打開一則意見回饋會看到 Email 與記錄檔:留下操作紀錄(只記這則的編號,不記 Email)。
+    g.audit_read = True
     with db.connection() as conn:
         with conn.cursor() as cur:
             item = feedback_db.get(cur, str(feedback_id))
     if item is None:
         return _error(404, "not_found", "找不到這則意見回饋")
-    attachment = item.pop("attachment")
-    item["logs"] = None
-    if attachment is not None:
-        try:
-            raw = payload.gunzip_limited(bytes(attachment), 4 * 1024 * 1024)
-            try:
-                item["logs"] = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                item["logs"] = {"text": raw.decode("utf-8", errors="replace")}
-        except payload.PayloadError:
-            item["logs"] = {"text": "（記錄檔解不開）"}
+    # 後端開始檢查記錄檔之前存下的意見回饋,不能當 JSON 顯示的就改顯示純文字,
+    # 才打得開、刪得掉(shared.feedback_logs)。
+    item["logs"] = feedback_logs.for_console(item.pop("attachment"), 4 * 1024 * 1024)
     return jsonify(item)
 
 

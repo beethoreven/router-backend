@@ -37,6 +37,8 @@ class MamaFufoodConfig:
     # 意見回饋資料表超過這個大小就不再收附件(記錄檔),並在後台顯示警告。
     feedback_table_limit_mb: int = 150
     session_idle_days: int = 90
+    # 後台 session 從登入算起滿這麼多天也會失效,不論有沒有在用(shared.admin_auth 的 max_days)。
+    session_max_days: int = 180
     # 「這張 session 是哪個管理員」的快取秒數。拿掉權限後最慢這麼久生效。
     auth_cache_ttl_seconds: int = 30
     # 第一個請求進來時在背景載入公用資料快取。只有測試會關掉。
@@ -61,6 +63,7 @@ class MamaFufoodConfig:
             feedback_retention_days=s.int("FEEDBACK_RETENTION_DAYS", 90),
             feedback_table_limit_mb=s.int("FEEDBACK_TABLE_LIMIT_MB", 150),
             session_idle_days=s.int("SESSION_IDLE_DAYS", 90),
+            session_max_days=s.int("SESSION_MAX_DAYS", 180),
             auth_cache_ttl_seconds=s.int("AUTH_CACHE_TTL_SECONDS", 30),
             start_cache_loader=s.text("START_CACHE_LOADER", "1") != "0",
             app_repo=s.text("APP_REPO", cls.app_repo),

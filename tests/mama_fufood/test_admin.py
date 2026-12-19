@@ -183,3 +183,42 @@ def test_logout(client, admin_token):
     h = admin_headers(admin_token)
     assert client.post("/api/admin/logout", headers=h).status_code == 200
     assert client.get("/api/admin/me", headers=h).status_code == 401
+
+
+def test_admin_session_ends_180_days_after_sign_in_even_when_in_use(client, admin_token):
+    from apps.mama_fufood import auth, config
+    from apps.mama_fufood import db as app_db
+
+    assert config.get().session_max_days == 180
+    h = admin_headers(admin_token)
+    with app_db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE sessions SET created_at = now() - interval '179 days', last_seen_at = now()")
+    auth.admin.forget_all()
+    assert client.get("/api/admin/me", headers=h).status_code == 200
+    with app_db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE sessions SET created_at = now() - interval '181 days', last_seen_at = now()")
+    auth.admin.forget_all()
+    assert client.get("/api/admin/me", headers=h).status_code == 401
+
+
+def test_system_page_sees_a_stale_app_config_in_the_cache(client, admin_token, monkeypatch):
+    from apps.mama_fufood import cache
+
+    h = admin_headers(admin_token)
+    assert client.put("/api/admin/app-config", json={"force_reason": "一"}, headers=h).status_code == 200
+    assert client.get("/api/admin/overview", headers=h).get_json()["cache_consistent"] is True
+    reload = cache.public.reload
+
+    def down():
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(cache.public, "reload", down)
+    assert client.put("/api/admin/app-config", json={"force_reason": "二"}, headers=h).status_code == 200
+    overview = client.get("/api/admin/overview", headers=h).get_json()
+    assert overview["cache_consistent"] is False, "資料集版本一致,但 App 版本設定不一致"
+    assert overview["cache"]["app_config_updated_at"] != overview["app_config_updated_at"]
+    monkeypatch.setattr(cache.public, "reload", reload)
+    assert client.post("/api/admin/cache/reload", headers=h).status_code == 200
+    assert client.get("/api/admin/overview", headers=h).get_json()["cache_consistent"] is True

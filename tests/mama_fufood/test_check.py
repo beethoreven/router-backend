@@ -80,7 +80,10 @@ def test_bad_request_does_not_count(client, db):
 
 
 def test_not_ready_does_not_count(client, monkeypatch):
-    """快取還沒載入、資料庫也連不上:回 503,不扣額度。"""
+    """快取還沒載入、資料庫也連不上:回 503,不扣額度。
+
+    行程啟動後第一個登入的請求也要讀「登出所有裝置」的紀錄(auth.passes),資料庫連不上時在那一步就回
+    503 db_unavailable;App 對每一種 503 都一樣處理(api_client.dart 的 isNotReady 只看狀態碼)。"""
     client.get("/ready")  # 先讓 app 載入(設定在載入時才設好)
     monkeypatch.setattr(config, "_current",
                         dataclasses.replace(config.get(), database_url="postgresql://127.0.0.1:1/nothing"))
@@ -88,7 +91,7 @@ def test_not_ready_does_not_count(client, monkeypatch):
     cache.public.reset_for_tests()
     resp = client.post("/api/v1/check", json=_body(), headers=pass_headers())
     assert resp.status_code == 503
-    assert resp.get_json()["code"] == "not_ready"
+    assert resp.get_json()["code"] in ("not_ready", "db_unavailable")
     assert public.check_quota.used("user-1") == 0
 
 
@@ -131,3 +134,12 @@ def test_platform_is_checked(client, db):
     body = _body()
     assert client.post("/api/v1/check", json={**body, "platform": "android"}, headers=pass_headers()).status_code == 200
     assert client.post("/api/v1/check", json={**body, "platform": "windows"}, headers=pass_headers()).status_code == 400
+
+
+def test_check_tells_the_server_time(client, db):
+    """每日檢查一律附上伺服器的時間,跟同一個服務上的其他 App 一樣。"""
+    from datetime import datetime, timedelta
+
+    data = client.post("/api/v1/check", json=_body(), headers=pass_headers()).get_json()
+    sent = datetime.fromisoformat(data["server_time"])
+    assert sent.tzinfo is not None and abs(datetime.now(sent.tzinfo) - sent) < timedelta(minutes=1)
