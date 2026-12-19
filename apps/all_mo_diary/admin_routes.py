@@ -201,7 +201,7 @@ def delete_font(font_id: int):
 @bp.post("/fonts/<int:font_id>/file")
 @require_admin
 def upload_font_file(font_id: int):
-    """Body: the raw .otf.gz from tools/reduce_font.py (Content-Type: application/gzip). Streamed to the
+    """Body: the raw .otf.gz made by the font-reducing tool (Content-Type: application/gzip). Streamed to the
     fonts repository's GitHub Release without being kept in memory (github_release.py)."""
     if _edit(fonts.get, font_id) is None:
         return _error(404, "not_found", "找不到這個字體")
