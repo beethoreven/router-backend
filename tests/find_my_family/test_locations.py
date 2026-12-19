@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 
 import psycopg
@@ -198,3 +199,13 @@ def test_background_load_stops_once_a_request_loaded_it(monkeypatch):
     monkeypatch.setattr(state_module.time, "sleep", sleep)
     fs._retry_until_loaded()
     assert waits == [30]
+
+
+def test_ready_never_says_when_someone_last_moved(client, mom):
+    """/ready needs no sign-in; a time in it (the last database connection) would tell anyone polling it
+    when a family member last moved, because a new location point is what makes the app connect."""
+    _, headers = mom
+    assert _upload(client, headers, [point(25.0, 121.5)]).status_code < 300
+    resp = client.get("/ready")
+    assert resp.status_code == 200
+    assert not re.search(r'"\w*(_at|last_ok)"\s*:', resp.get_data(as_text=True))

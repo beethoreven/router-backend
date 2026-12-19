@@ -15,14 +15,14 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
 
 from flask import jsonify
 
 from router.settings import AppSettings
 from shared.flask_app import allow_cors, new_app
+from shared.snapshot_cache import public_status
 
-from . import admin_routes, cache, config, db, routes
+from . import admin_routes, cache, config, routes
 
 log = logging.getLogger(__name__)
 
@@ -48,15 +48,14 @@ def create_app(settings: AppSettings):
         """快取載入了沒(部署後確認用)。快取是從資料庫載入的,載入成功就代表資料庫連得上。
 
         ★ 這支不需要登入,所以**不碰資料庫**:否則任何人一直打,就能讓 Neon 一直醒著、把免費額度
-          用完。最後一次連上資料庫的時間取自 shared.database 記下的值。
+          用完。
+        ★ 也不回任何時間(public_status 會拿掉):時間會讓外人知道什麼時候有人在用。
         """
         status = cache.status()
-        last = db.database.last_ok
         return jsonify({
             "ok": status["loaded"],
-            "cache": status,
+            "cache": public_status(status),
             "database_configured": bool(config.get().database_url),
-            "database_last_ok": datetime.fromtimestamp(last, timezone.utc).isoformat() if last else None,
         }), 200 if status["loaded"] else 503
 
     if cfg.start_cache_loader:

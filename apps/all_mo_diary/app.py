@@ -15,14 +15,14 @@ from shared/ (auth.py and db.py say which pieces).
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
 
 from flask import jsonify
 
 from router.settings import AppSettings
 from shared.flask_app import allow_cors, new_app
+from shared.snapshot_cache import public_status
 
-from . import admin_routes, cache, config, db, routes
+from . import admin_routes, cache, config, routes
 
 log = logging.getLogger(__name__)
 
@@ -52,14 +52,13 @@ def create_app(settings: AppSettings):
         ★ No sign-in needed here, so it never touches the database itself: otherwise anyone calling
           it repeatedly could keep the database awake and use up its free hours. The first request
           after a start may answer 503: it is the one that starts the background load.
+        ★ No times either (public_status drops them): a time tells an outsider when someone used the app.
         """
         status = cache.status()
-        last = db.database.last_ok
         return jsonify({
             "ok": status["loaded"],
-            "cache": status,
+            "cache": public_status(status),
             "database_configured": bool(config.get().database_url),
-            "database_last_ok": datetime.fromtimestamp(last, timezone.utc).isoformat() if last else None,
         }), 200 if status["loaded"] else 503
 
     if cfg.start_cache_loader:

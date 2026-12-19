@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from datetime import date, timedelta
 from types import MappingProxyType
@@ -62,6 +63,7 @@ def test_ready_turns_ok_once_the_cache_is_loaded(db_client):
     assert meta["data_loaded"] is True
     resp = db_client.get("/ready")
     assert resp.status_code == 200 and resp.get_json()["ok"] is True
+    assert not re.search(r'"\w*(_at|last_ok)"\s*:', resp.get_data(as_text=True))  # no times in a public answer
 
 
 def test_daily_reload_happens_in_the_background(db_config):

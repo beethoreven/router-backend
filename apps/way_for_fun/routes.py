@@ -30,13 +30,13 @@ monthly_limit（這個月的 Google 免費額度用完了，google_budget.py）�
 from __future__ import annotations
 
 import threading
-from datetime import datetime, timezone
 
 from flask import Flask, g, jsonify, request
 
 from shared.payload import PayloadError
 from shared import timeutil
 from shared.quota import DailyCounter
+from shared.snapshot_cache import public_status
 
 from . import age, age_rules, cache, categories, config, db, google_budget, inputs, ip_limit, modes, recommend, sources
 from .planner import plan as planner, routine as routine_mod, stops as stops_mod
@@ -167,16 +167,16 @@ def _give_back(kind: str, deadline: Deadline) -> None:
 def register(app: Flask) -> None:
     @app.get("/ready")
     def ready():
-        """部署後確認用。★ 不碰資料庫：這支誰都能打，不能變成讓 Neon 一直醒著的方法。"""
+        """部署後確認用。★ 不碰資料庫：這支誰都能打，不能變成讓 Neon 一直醒著的方法。
+        ★ 也不回任何時間（public_status 會拿掉）：時間會讓外人知道什麼時候有人在用。
+        """
         missing = config.get().missing()
         status = cache.status()
-        last = db.database.last_ok
         ok = not missing and status["loaded"]
         return jsonify({
             "ok": ok,
             "missing": missing,
-            "cache": status,
-            "database_last_ok": datetime.fromtimestamp(last, timezone.utc).isoformat() if last else None,
+            "cache": public_status(status),
         }), 200 if ok else 503
 
     @app.get("/api/meta")

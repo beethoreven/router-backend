@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from tests.all_know_note.conftest import admin_headers
@@ -28,7 +30,8 @@ def test_ready_before_and_after_the_cache_loads(client):
     cache.public.reload()
     after = client.get(f"{APP}/ready")
     assert after.status_code == 200
-    assert after.get_json()["ok"] is True and after.get_json()["database_last_ok"] is not None
+    assert after.get_json()["ok"] is True
+    assert not re.search(r'"\w*(_at|last_ok)"\s*:', after.get_data(as_text=True))  # no times in a public answer
 
 
 def test_ready_never_touches_the_database(client, monkeypatch):
