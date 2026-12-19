@@ -151,3 +151,11 @@ def test_a_stale_value_refreshes_in_the_background_without_waiting(client, githu
         threading.Event().wait(0.02)
     assert latest_release.current() == "3.5.0"
     assert len(github.calls) == 1
+
+
+def test_the_app_repo_comes_from_the_environment_only():
+    """No repository written into the code: like the other apps, MAMA_FUFOOD__APP_REPO says where the
+    releases are, and without it no newest version is reported."""
+    from apps.mama_fufood.config import MamaFufoodConfig
+
+    assert MamaFufoodConfig().app_repo == ""
