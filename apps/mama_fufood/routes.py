@@ -11,23 +11,27 @@ import base64
 import binascii
 import gzip
 import json
+import logging
 import re
 import threading
+import traceback
+from pathlib import Path
 
 from flask import Blueprint, jsonify, request
 from psycopg.types.json import Jsonb
 
-from shared import google_auth, payload, timeutil
+from shared import feedback_logs, google_auth, payload, timeutil
 from shared.quota import DailyCounter
-from shared.textutil import graphemes
+from shared.textutil import graphemes, too_deep
 
 from . import cache, config, db, export_formats, latest_release
 from . import feedback as feedback_db
 from . import textutil
-from .auth import app_pass, rejections, secret
+from .auth import passes, rejections, secret
 from .textutil import parse_version
 
 bp = Blueprint("public", __name__)
+log = logging.getLogger(__name__)
 
 # 每日檢查的內容很小(版本號而已),上限給 16 KB。
 CHECK_MAX_BYTES = 16 * 1024
@@ -50,12 +54,16 @@ convert_quota = DailyCounter(lambda: config.get().convert_daily_limit)
 # App 每天最多送 3 則新的 + 重送待送清單 5 次,20 次綽綽有餘。
 FEEDBACK_ATTEMPTS_PER_DAY = 20
 feedback_attempts = DailyCounter(lambda: FEEDBACK_ATTEMPTS_PER_DAY)
+# 登出所有裝置要寫資料庫;真的帳號每次都要重新登入才能再按,這裡再限制每天的次數(在記憶體,寫入之前)。
+REVOKE_ATTEMPTS_PER_DAY = 10
+revoke_attempts = DailyCounter(lambda: REVOKE_ATTEMPTS_PER_DAY)
 # 轉換要把整份紀錄放進記憶體;Render 免費方案只有 512 MB,同時只做一份。
 _convert_slot = threading.BoundedSemaphore(1)
 
 PLATFORMS = ("android", "ios")
 
-_UUID4 = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+# 用 fullmatch,不用「^…$」:後者連結尾多一個換行也會通過。
+_UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
 
 def _error(status: int, code: str, message: str, **extra):
@@ -66,8 +74,9 @@ def _identify():
     """App 的請求只收通行證(auth.app_pass)。Google 的 ID Token 只有登入的 /api/v1/session 收。
 
     ★ 不是通行證就直接拒絕,不拿去給 Google 驗:沒登入的請求不會讓伺服器去抓 Google 的金鑰。
+    帳號按過「登出所有裝置」,在那之前發出的通行證也當成過期(auth.passes;在記憶體裡查)。
     """
-    claims = app_pass.verify(secret(), google_auth.extract_bearer_token(request))
+    claims = passes.verify(google_auth.extract_bearer_token(request))
     if claims is None:
         rejections.note("無效憑證")
         return None, _error(401, "invalid_token", "登入憑證無效或已過期")
@@ -82,14 +91,35 @@ def session():
 
     伺服器不保存任何東西:通行證本身帶著帳號編號、Email 與到期時間,用簽章防偽造。
     """
-    if not secret():
-        return _error(503, "not_configured", "後端還沒設定 SESSION_SECRET")
+    if not secret() or not config.get().google_client_id:
+        # 沒設定就說沒設定(503),不要讓每個人都收到「登入憑證無效」(401)。
+        return _error(503, "not_configured", "後端還沒設定登入")
     claims = google_auth.verify(google_auth.extract_bearer_token(request), config.get().google_client_id)
     if claims is None:
         rejections.note("無效憑證")
         return _error(401, "invalid_token", "登入憑證無效或已過期")
-    token, exp = app_pass.issue(secret(), claims["sub"], claims["email"])
+    # 這個 Google 憑證是在帳號按「登出所有裝置」之前發的(例如另一支手機記憶體裡還沒過期的那張):
+    # 不換通行證,不然那支手機馬上又登入了。真的重新登入會向 Google 拿一張新的。
+    issued = passes.issue(claims["sub"], claims["email"], google_iat=claims.get("iat"))
+    if issued is None:
+        rejections.note("登出所有裝置之前的 Google 憑證")
+        return _error(401, "invalid_token", "這個帳號已登出所有裝置，請重新登入")
+    token, exp = issued
     return jsonify({"token": token, "expires_at": exp})
+
+
+@bp.post("/api/v1/session/revoke-all")
+def revoke_all():
+    """登出所有裝置:這個帳號到現在為止拿到的每一張通行證(包含送出這個請求的那張)之後都回 401;
+    重新登入拿到的新通行證照常可用。不讀內容。"""
+    claims, err = _identify()
+    if err:
+        return err
+    if not revoke_attempts.try_take(claims["sub"]):
+        rejections.note("登出所有裝置次數過多")
+        return _error(429, "daily_limit", "今天的操作次數已達上限，明天會自動恢復")
+    passes.revoke(claims["sub"])
+    return jsonify({"status": "ok"})
 
 
 # ── 每日檢查 ──────────────────────────────────────────────────
@@ -177,9 +207,11 @@ def check():
         result["datasets"][name] = entry
     if needs_app_update:
         result["notice"] = cfg["dataset_notice"]
-    if claims.get("renew"):
+    renewed = passes.renew(claims) if claims.get("renew") else None
+    if renewed:
         # 通行證發出超過一段時間:順便換一張新的,有在用的人就不會遇到過期。
-        result["session_token"], result["session_expires_at"] = app_pass.issue(secret(), claims["sub"], claims["email"])
+        # 這個請求進行中帳號剛好按了「登出所有裝置」,就不換(None)。
+        result["session_token"], result["session_expires_at"] = renewed
     return jsonify(result)
 
 
@@ -201,7 +233,7 @@ def _parse_feedback(body) -> dict:
     if textutil.contains(body, textutil.UNSTORABLE):
         raise payload.PayloadError("內容有無法處理的字元，請刪掉特殊符號後再送出")
     fid = body.get("id")
-    if not isinstance(fid, str) or not _UUID4.match(fid):
+    if not isinstance(fid, str) or not _UUID4.fullmatch(fid):
         raise payload.PayloadError("意見回饋編號的格式不對")
     kind = body.get("kind")
     if kind not in feedback_db.KINDS:
@@ -212,12 +244,14 @@ def _parse_feedback(body) -> dict:
     if graphemes(description) > DESCRIPTION_MAX_CHARS:
         raise payload.PayloadError(f"描述最多 {DESCRIPTION_MAX_CHARS} 字")
     install_id = body.get("install_id")
-    if not isinstance(install_id, str) or not _UUID4.match(install_id):
+    if not isinstance(install_id, str) or not _UUID4.fullmatch(install_id):
         raise payload.PayloadError("安裝 ID 的格式不對")
     if parse_version(body.get("app_version")) is None:
         raise payload.PayloadError("App 版本的格式不對")
     snapshot = body.get("snapshot")
-    if not isinstance(snapshot, dict) or len(json.dumps(snapshot, ensure_ascii=False).encode()) > SNAPSHOT_MAX_BYTES:
+    # 先看深度:巢狀夠深時 json.dumps 自己就會失敗(shared.textutil.MAX_JSON_DEPTH)。
+    if (not isinstance(snapshot, dict) or too_deep(snapshot)
+            or len(json.dumps(snapshot, ensure_ascii=False).encode()) > SNAPSHOT_MAX_BYTES):
         raise payload.PayloadError("快照的格式不對或太大")
 
     attachment = None
@@ -233,7 +267,7 @@ def _parse_feedback(body) -> dict:
             raise payload.PayloadError("記錄檔的格式不對") from exc
         if len(attachment) > ATTACHMENT_MAX_COMPRESSED:
             raise payload.PayloadError("記錄檔太大", 413, "too_large")
-        payload.gunzip_limited(attachment, ATTACHMENT_MAX_DECOMPRESSED)
+        # 內容在扣過嘗試次數之後才由 feedback_logs.check_attachment 檢查。
 
     return {
         "id": fid,
@@ -269,9 +303,14 @@ def submit_feedback():
     except payload.PayloadError as exc:
         return _error(exc.status, exc.code, str(exc))
 
+    # 先扣嘗試次數,再解壓、解析記錄檔:解析是最花資源的部分,沒通過檢查的也要算一次,每個帳號才有上限。
     if not feedback_attempts.try_take(claims["sub"]):
         rejections.note("意見回饋嘗試過多")
         return _error(429, "daily_limit", "今天的意見回饋已達上限，明天會自動恢復")
+    try:
+        feedback_logs.check_attachment(row["attachment"], ATTACHMENT_MAX_DECOMPRESSED)
+    except payload.PayloadError as exc:
+        return _error(exc.status, exc.code, str(exc))
     email = claims["email"]
     dropped = False
     with db.connection() as conn:
@@ -359,7 +398,11 @@ def convert():
             converted, missing = export_formats.convert(data)
             if not missing and export_formats.validate(converted):
                 raise ValueError("轉換結果沒有通過檢查")
-        except Exception:  # noqa: BLE001 - 轉換程式的錯;不記內容,把額度還回去
+        except Exception as exc:  # noqa: BLE001 - 轉換程式的錯:把額度還回去
+            # 只記例外的型別與發生的位置:例外的訊息可能引用到紀錄內容,不能記。
+            where = traceback.extract_tb(exc.__traceback__)[-1]
+            log.error("format conversion failed from v%s: %s at %s:%s",
+                      version, type(exc).__name__, Path(where.filename).name, where.lineno)
             convert_quota.give_back(claims["sub"])
             return _error(500, "convert_failed", "轉換失敗，請把這個問題回報給我們")
         return _gzip_json({"format_version": export_formats.CURRENT, "data": converted, "missing": missing})

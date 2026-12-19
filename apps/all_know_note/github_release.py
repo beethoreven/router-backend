@@ -197,9 +197,11 @@ def delete_asset(asset_id, repo: str, token: str) -> None:
 
 
 def _delete_asset(resp, repo: str, token: str) -> None:
+    """Removes the asset of an upload that failed a check after GitHub took it. Best effort, and a refusal
+    is logged like delete_asset's (requests doesn't raise on an error answer)."""
     try:
         asset_id = resp.json().get("id") if resp is not None and resp.status_code in (200, 201) else None
-        if asset_id:
-            requests.delete(f"{API}/repos/{repo}/releases/assets/{asset_id}", headers=_headers(token), timeout=20)
-    except Exception:  # noqa: BLE001 — best effort; a stray asset is harmless (never listed)
-        log.warning("could not delete rejected font asset")
+    except Exception as exc:  # noqa: BLE001 — an answer that isn't JSON: no id to delete by
+        log.warning("could not delete rejected font asset: %s", type(exc).__name__)
+        return
+    delete_asset(asset_id, repo, token)

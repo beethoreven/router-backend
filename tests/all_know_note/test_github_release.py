@@ -148,3 +148,13 @@ def test_delete_asset_that_cannot_reach_github_is_logged_with_the_error(monkeypa
     with caplog.at_level("WARNING"):
         github_release.delete_asset(99, "owner/fonts", "token")
     assert "ConnectionError" in caplog.text
+
+
+@pytest.mark.parametrize("answer", [403, 404, 500])
+def test_a_rejected_upload_whose_asset_github_will_not_delete_is_logged(fake_github, monkeypatch, caplog, answer):
+    """The asset of a file that failed a check after GitHub took it: a refused delete leaves a trace."""
+    monkeypatch.setattr(github_release.requests, "delete", lambda url, headers, timeout: _Resp(answer, {}))
+    gz = gzip.compress(b"OTTO" + b"y" * 100000)
+    with caplog.at_level("WARNING"), pytest.raises(github_release.UploadError, match="不完整"):
+        _upload(gz[: len(gz) // 2])
+    assert f"GitHub answered {answer}" in caplog.text

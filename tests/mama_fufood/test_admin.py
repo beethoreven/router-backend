@@ -183,3 +183,198 @@ def test_logout(client, admin_token):
     h = admin_headers(admin_token)
     assert client.post("/api/admin/logout", headers=h).status_code == 200
     assert client.get("/api/admin/me", headers=h).status_code == 401
+
+
+def test_admin_session_ends_180_days_after_sign_in_even_when_in_use(client, admin_token):
+    from apps.mama_fufood import auth, config
+    from apps.mama_fufood import db as app_db
+
+    assert config.get().session_max_days == 180
+    h = admin_headers(admin_token)
+    with app_db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE sessions SET created_at = now() - interval '179 days', last_seen_at = now()")
+    auth.admin.forget_all()
+    assert client.get("/api/admin/me", headers=h).status_code == 200
+    with app_db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE sessions SET created_at = now() - interval '181 days', last_seen_at = now()")
+    auth.admin.forget_all()
+    assert client.get("/api/admin/me", headers=h).status_code == 401
+
+
+def test_system_page_sees_a_stale_app_config_in_the_cache(client, admin_token, monkeypatch):
+    from apps.mama_fufood import cache
+
+    h = admin_headers(admin_token)
+    assert client.put("/api/admin/app-config", json={"force_reason": "一"}, headers=h).status_code == 200
+    assert client.get("/api/admin/overview", headers=h).get_json()["cache_consistent"] is True
+    reload = cache.public.reload
+
+    def down():
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(cache.public, "reload", down)
+    assert client.put("/api/admin/app-config", json={"force_reason": "二"}, headers=h).status_code == 200
+    overview = client.get("/api/admin/overview", headers=h).get_json()
+    assert overview["cache_consistent"] is False, "資料集版本一致,但 App 版本設定不一致"
+    assert overview["cache"]["app_config_updated_at"] != overview["app_config_updated_at"]
+    monkeypatch.setattr(cache.public, "reload", reload)
+    assert client.post("/api/admin/cache/reload", headers=h).status_code == 200
+    assert client.get("/api/admin/overview", headers=h).get_json()["cache_consistent"] is True
+
+
+def test_a_failed_cache_reload_is_reported_not_taken_for_a_failed_save(client, admin_token, monkeypatch):
+    """App 版本設定已經寫進資料庫,只是快取沒更新:不能當成儲存失敗,要回報出去讓後台提醒。"""
+    from apps.mama_fufood import cache
+
+    h = admin_headers(admin_token)
+    assert client.put("/api/admin/app-config", json={"force_reason": "一"}, headers=h).get_json()["cache_reloaded"] is True
+    reload = cache.public.reload
+
+    def down():
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(cache.public, "reload", down)
+    saved = client.put("/api/admin/app-config", json={"min_app_version": "9.0.0", "force_reason": "二"}, headers=h)
+    assert saved.status_code == 200
+    assert saved.get_json()["force_reason"] == "二" and saved.get_json()["cache_reloaded"] is False
+    body = {"app_version": "1.0.0", "platform": "android", "datasets": {"food_list": {"version": None, "formats": [1]}}}
+    assert client.post("/api/v1/check", json=body, headers=pass_headers()).get_json()["force_update"] is False, \
+        "快取還是舊的"
+    monkeypatch.setattr(cache.public, "reload", reload)
+    assert client.post("/api/admin/cache/reload", headers=h).status_code == 200
+    assert client.post("/api/v1/check", json=body, headers=pass_headers()).get_json()["force_update"] is True
+
+
+# ── 發布與刪除草稿不能交錯 ──
+
+def _in_thread(fn):
+    """在另一條執行緒跑 fn;回傳一個函式,等它結束並拿回結果或例外。"""
+    import threading
+    import time
+
+    out = {}
+
+    def run():
+        try:
+            out["value"] = fn()
+        except Exception as exc:  # noqa: BLE001
+            out["error"] = exc
+
+    t = threading.Thread(target=run)
+    t.start()
+    time.sleep(0.5)  # 夠它走到另一個交易握著的鎖
+    assert t.is_alive(), "應該在等另一個交易的鎖"
+
+    def wait():
+        t.join(10)
+        return out
+
+    return wait
+
+
+def _draft_food(client, admin_token, name="新菜") -> int:
+    h = admin_headers(admin_token)
+    group = client.get("/api/admin/overview", headers=h).get_json()["draft"]["groups"][0]["id"]
+    resp = client.post("/api/admin/foods", json={"group_id": group, "name": name, "emoji": "🥕"}, headers=h)
+    assert resp.status_code == 201, resp.get_json()
+    return resp.get_json()["id"]
+
+
+def test_deleting_a_draft_while_it_is_being_published_deletes_nothing(client, admin_token):
+    """兩位管理員:一位發布,一位同時刪掉同一個(到那時還沒發布的)食材。"""
+    import psycopg
+
+    from apps.mama_fufood import datasets
+    from tests.conftest import TEST_DATABASE_URL
+
+    food_id = _draft_food(client, admin_token)
+    with psycopg.connect(TEST_DATABASE_URL) as publisher, publisher.cursor() as cur:
+        datasets.publish(cur, "food_list", "admin@example.com")      # 還沒 commit
+
+        def delete():
+            with psycopg.connect(TEST_DATABASE_URL) as deleter, deleter.cursor() as dcur:
+                datasets.delete_food(dcur, food_id)
+
+        wait = _in_thread(delete)
+        publisher.commit()
+    out = wait()
+    assert isinstance(out.get("error"), datasets.EditError), "先發布了:不能再刪"
+    foods = client.get("/api/admin/overview", headers=admin_headers(admin_token)).get_json()["draft"]["foods"]
+    assert food_id in [f["id"] for f in foods]
+
+
+def test_publishing_while_a_draft_is_being_deleted_leaves_it_out(client, admin_token):
+    import psycopg
+
+    from apps.mama_fufood import datasets
+    from tests.conftest import TEST_DATABASE_URL
+
+    gone = _draft_food(client, admin_token, "刪掉")
+    kept = _draft_food(client, admin_token, "留下")
+    with psycopg.connect(TEST_DATABASE_URL) as deleter, deleter.cursor() as cur:
+        datasets.delete_food(cur, gone)                                # 還沒 commit
+
+        def publish():
+            with psycopg.connect(TEST_DATABASE_URL) as publisher, publisher.cursor() as pcur:
+                return datasets.publish(pcur, "food_list", "admin@example.com")
+
+        wait = _in_thread(publish)
+        deleter.commit()
+    out = wait()
+    assert "error" not in out, out
+    with psycopg.connect(TEST_DATABASE_URL) as conn:
+        content = datasets.latest(conn.cursor(), "food_list")["content"]
+    ids = [f["id"] for f in content["foods"]]
+    assert kept in ids and gone not in ids, "新版本不會列出已經刪掉的食材"
+
+
+# ── 新增食材與刪除分組交錯:409,不是 500 ──
+
+def _empty_group(client, admin_token) -> int:
+    resp = client.post("/api/admin/groups", json={"name": "新組", "emoji": "🥦"}, headers=admin_headers(admin_token))
+    assert resp.status_code == 201, resp.get_json()
+    return resp.get_json()["id"]
+
+
+def test_adding_a_food_while_its_group_is_being_deleted_is_409(client, admin_token):
+    import psycopg
+
+    from apps.mama_fufood import datasets
+    from tests.conftest import TEST_DATABASE_URL
+
+    group = _empty_group(client, admin_token)
+    with psycopg.connect(TEST_DATABASE_URL) as deleter, deleter.cursor() as cur:
+        datasets.delete_group(cur, group)                              # 還沒 commit
+
+        def add_food():
+            return client.post("/api/admin/foods", json={"group_id": group, "name": "新菜", "emoji": "🥕"},
+                               headers=admin_headers(admin_token))
+
+        wait = _in_thread(add_food)
+        deleter.commit()
+    resp = wait()["value"]
+    assert resp.status_code == 409 and resp.get_json()["code"] == "conflict", resp.get_json()
+    assert "重新整理" in resp.get_json()["error"]
+
+
+def test_deleting_a_group_while_a_food_is_being_added_to_it_is_409(client, admin_token):
+    import psycopg
+
+    from apps.mama_fufood import datasets
+    from tests.conftest import TEST_DATABASE_URL
+
+    group = _empty_group(client, admin_token)
+    with psycopg.connect(TEST_DATABASE_URL) as adder, adder.cursor() as cur:
+        datasets.create_food(cur, {"group_id": group, "name": "新菜", "emoji": "🥕"})   # 還沒 commit
+
+        def delete_group():
+            return client.delete(f"/api/admin/groups/{group}", headers=admin_headers(admin_token))
+
+        wait = _in_thread(delete_group)
+        adder.commit()
+    resp = wait()["value"]
+    assert resp.status_code == 409 and resp.get_json()["code"] == "conflict", resp.get_json()
+    foods = client.get("/api/admin/overview", headers=admin_headers(admin_token)).get_json()["draft"]["foods"]
+    assert any(f["group_id"] == group for f in foods), "食材留著,分組也還在"

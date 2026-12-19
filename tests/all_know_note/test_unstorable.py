@@ -88,3 +88,9 @@ def test_a_request_without_a_pass_never_reaches_google(client, monkeypatch):
     assert client.post(FEEDBACK, json=_feedback(), headers=google_token).status_code == 401
     body = {"app_version": "1.0.0", "platform": "android", "fonts_version": None}
     assert client.post(CHECK, json=body, headers=google_token).status_code == 401
+
+
+@pytest.mark.parametrize("version", ["0.1.0\n", "０.1.0", "0.1.٠"])
+def test_a_version_is_ascii_digits_only(client, version):
+    body = {"app_version": version, "platform": "android", "fonts_version": None}
+    assert client.post(CHECK, json=body, headers=pass_for()).status_code == 400

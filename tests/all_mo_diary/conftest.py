@@ -51,6 +51,8 @@ def db_clean(empty_database):
     routes.check_quota.clear()
     routes.feedback_attempts.clear()
     routes.convert_quota.clear()
+    routes.revoke_attempts.clear()
+    auth.passes.reset_for_tests()
     latest_release.reset()
     admin_routes.login_attempts.clear()
     yield

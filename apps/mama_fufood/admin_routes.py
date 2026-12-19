@@ -9,11 +9,10 @@
 
 from __future__ import annotations
 
-import json
-
 from flask import Blueprint, g, jsonify, request
+from psycopg import errors as pg_errors
 
-from shared import google_auth, payload
+from shared import feedback_logs, google_auth, payload
 from shared.admin_auth import normalize_email
 from shared.quota import DailyCounter
 
@@ -51,6 +50,14 @@ def _payload_error(exc):
     return _error(exc.status, exc.code, str(exc))
 
 
+@bp.errorhandler(pg_errors.ForeignKeyViolation)
+def _group_changed_meanwhile(_exc):
+    # 唯一的外鍵是「食材屬於哪個分組」。兩位管理員同時操作時才會走到這裡:一位刪分組(那時分組裡
+    # 還沒有食材),另一位同時把食材新增或移到這個分組。兩邊各自檢查都沒問題,資料庫最後擋下其中一個。
+    # 回 409 加說明(不是 500):重新整理就會看到現在的樣子。
+    return _error(409, "conflict", "這個分組剛被刪除，或同時有人在這個分組加了食材；請重新整理後再試")
+
+
 @bp.errorhandler(datasets.EditError)
 @bp.errorhandler(app_config.ConfigError)
 def _edit_error(exc):
@@ -66,8 +73,8 @@ def login():
 
     操作紀錄也一樣:確認是管理員之後才設 g.audit_actor。隱私權政策寫明網站登入的憑證用完即丟、
     不寫進資料庫,所以非管理員被拒的那一次不能留下 Email(沒有帳號的 403 不會記)。"""
-    if not admin.enabled():
-        return _error(503, "not_configured", "後端還沒設定 SESSION_SECRET")
+    if not admin.enabled() or not config.get().google_client_id:
+        return _error(503, "not_configured", "後端還沒設定登入")
     body = _body()
     claims = google_auth.verify(body.get("credential"), config.get().google_client_id)
     if claims is None:
@@ -137,14 +144,19 @@ def overview():
                     "has_changes": datasets.has_changes(cur, name),
                     "history": datasets.history(cur, name),
                 }
-            fb_bytes = feedback_db.table_bytes(cur)
+            config_row = app_config.get(cur)
+            fb_bytes = feedback_db.data_bytes(cur)
     cache_status = cache.status()
     db_versions = {name: info["version"] for name, info in releases.items()}
     return jsonify({
         "draft": draft,
         "releases": releases,
+        "app_config_updated_at": config_row["updated_at"],
         "cache": cache_status,
-        "cache_consistent": cache_status["loaded"] and cache_status["datasets"] == {k: v for k, v in db_versions.items() if v},
+        # 快取的兩半都要比:發布資料集與儲存 App 版本設定各自會重新載入快取,任何一次都可能失敗。
+        "cache_consistent": (cache_status["loaded"]
+                             and cache_status["datasets"] == {k: v for k, v in db_versions.items() if v}
+                             and cache_status["app_config_updated_at"] == config_row["updated_at"]),
         "feedback_table_mb": round(fb_bytes / 1024 / 1024, 2),
         "feedback_table_limit_mb": config.get().feedback_table_limit_mb,
     })
@@ -237,7 +249,7 @@ def publish(dataset: str):
     try:
         cache.public.reload()
         cache_ok = True
-    except Exception:  # noqa: BLE001 - 資料已經發布;快取晚點由背景或「重新載入快取」補上
+    except Exception:  # noqa: BLE001 - 資料已經發布;舊的快取會一直留著,直到按「重新載入快取」或重啟
         cache_ok = False
     return jsonify({"version": version, "cache_reloaded": cache_ok})
 
@@ -266,11 +278,12 @@ def put_app_config():
     _edit(app_config.update, body, g.admin_email)
     try:
         cache.public.reload()
-    except Exception:  # noqa: BLE001 - 已寫入資料庫;快取晚點補上
-        pass
+        cache_ok = True
+    except Exception:  # noqa: BLE001 - 已寫入資料庫,不能當成儲存失敗;回報出去,後台會提醒去「重新載入快取」
+        cache_ok = False
     with db.connection() as conn:
         with conn.cursor() as cur:
-            return jsonify(app_config.get(cur))
+            return jsonify({**app_config.get(cur), "cache_reloaded": cache_ok})
 
 
 @bp.get("/formats")
@@ -306,22 +319,16 @@ def list_feedback():
 @bp.get("/feedback/<uuid:feedback_id>")
 @require_admin
 def get_feedback(feedback_id):
+    # 打開一則意見回饋會看到 Email 與記錄檔:留下操作紀錄(只記這則的編號,不記 Email)。
+    g.audit_read = True
     with db.connection() as conn:
         with conn.cursor() as cur:
             item = feedback_db.get(cur, str(feedback_id))
     if item is None:
         return _error(404, "not_found", "找不到這則意見回饋")
-    attachment = item.pop("attachment")
-    item["logs"] = None
-    if attachment is not None:
-        try:
-            raw = payload.gunzip_limited(bytes(attachment), 4 * 1024 * 1024)
-            try:
-                item["logs"] = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                item["logs"] = {"text": raw.decode("utf-8", errors="replace")}
-        except payload.PayloadError:
-            item["logs"] = {"text": "（記錄檔解不開）"}
+    # 後端開始檢查記錄檔之前存下的意見回饋,不能當 JSON 顯示的就改顯示純文字,
+    # 才打得開、刪得掉(shared.feedback_logs)。
+    item["logs"] = feedback_logs.for_console(item.pop("attachment"), 4 * 1024 * 1024)
     return jsonify(item)
 
 

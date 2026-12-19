@@ -207,3 +207,29 @@ def test_requests_without_an_identity_do_not_touch_the_database(client, db, monk
     assert client.post("/api/admin/logout", headers={"Authorization": "Bearer " + "0" * 64}).status_code == 200
     assert client.post("/api/admin/login", data=b"{not json", content_type="application/json").status_code == 400
     assert opened == []
+
+
+def test_opening_a_feedback_report_is_recorded_without_the_address(client, admin_token):
+    fid = str(uuid.uuid4())
+    report = {"id": fid, "kind": "suggestion", "description": "月曆可以放大一點嗎",
+              "device_time": "2026-10-23T16:30:00+08:00", "install_id": str(uuid.uuid4()), "app_version": "1.0.0",
+              "build_number": "1000", "device_model": "SM-G991B", "os_version": "Android 14 (API 34)",
+              "snapshot": {"babies": 1}}
+    assert client.post("/api/v1/feedback", json=report,
+                       headers=pass_headers("u1", "user@example.com")).status_code == 201
+    h = admin_headers(admin_token)
+    assert client.get("/api/admin/feedback", headers=h).status_code == 200    # 列表:不記
+    assert client.get(f"/api/admin/feedback/{fid}", headers=h).status_code == 200
+    missing = str(uuid.uuid4())
+    assert client.get(f"/api/admin/feedback/{missing}", headers=h).status_code == 404
+
+    rows = _rows(client, admin_token)
+    assert _brief(rows[:2]) == [
+        ("admin@example.com", "admin.get_feedback", f"feedback_id={missing}", "failed"),
+        ("admin@example.com", "admin.get_feedback", f"feedback_id={fid}", "ok"),
+    ]
+    assert rows[2]["action"] == "admin.login"
+    assert "user@example.com" not in str(rows) and "月曆" not in str(rows)
+    # 沒有 session:什麼都讀不到,也不記。
+    assert client.get(f"/api/admin/feedback/{fid}").status_code == 401
+    assert len(_rows(client, admin_token)) == len(rows)

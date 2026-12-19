@@ -34,8 +34,10 @@ public = SnapshotCache(
 
 
 def status() -> dict:
+    """快取裡的內容,給後台跟資料庫比對:各資料集的版本,以及 App 版本設定最後修改的時間。"""
     snap = public.snapshot()
     if snap is None:
-        return {"loaded": False, "datasets": {}, "loaded_at": None}
+        return {"loaded": False, "datasets": {}, "app_config_updated_at": None, "loaded_at": None}
     return {"loaded": True, "loaded_at": snap["loaded_at"],
-            "datasets": {k: v["version"] for k, v in snap["datasets"].items()}}
+            "datasets": {k: v["version"] for k, v in snap["datasets"].items()},
+            "app_config_updated_at": snap["app_config"]["updated_at"]}

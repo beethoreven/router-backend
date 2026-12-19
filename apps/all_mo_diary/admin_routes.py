@@ -6,15 +6,13 @@ Writes take only whitelisted fields (each module validates); request bodies neve
 
 from __future__ import annotations
 
-import json
-
 from flask import Blueprint, g, jsonify, request
 
-from shared import google_auth, payload
+from shared import feedback_logs, google_auth, payload
 from shared.admin_auth import normalize_email
 from shared.quota import DailyCounter
 
-from . import app_config, cache, config, db, fonts, github_release
+from . import app_config, cache, config, db, fonts, github_release, textutil
 from . import feedback as feedback_db
 from .auth import admin, audit, rejections
 
@@ -37,6 +35,9 @@ def _body() -> dict:
     data = payload.read_json(request, ADMIN_MAX_BODY)
     if not isinstance(data, dict):
         raise payload.PayloadError("內容格式不對")
+    # Postgres takes neither NUL nor a lone surrogate: refused here, not as a 500 at the write.
+    if textutil.contains(data, textutil.UNSTORABLE):
+        raise payload.PayloadError("內容有無法處理的字元，請刪掉特殊符號後再送出")
     return data
 
 
@@ -50,7 +51,9 @@ def _reload_cache() -> bool:
     try:
         cache.public.reload()
         return True
-    except Exception:  # noqa: BLE001 — already written; the background loader or "reload" fixes it later
+    except Exception:  # noqa: BLE001 — the write is done, so this must not look like a failed write
+        # The old copy stays until someone presses "reload" or the service restarts: every caller
+        # reports it (cache_reloaded) so the console can say so.
         return False
 
 
@@ -104,6 +107,24 @@ def logout():
     return jsonify({"ok": True})
 
 
+@bp.post("/logout-all")
+@require_admin
+def logout_all():
+    """Signs this admin out of the console in every browser, this one included (a lost device, a
+    session that may have leaked)."""
+    email = g.admin_email
+
+    def _logout_all(cur):
+        admin.sessions.delete_for_email(cur, email)
+        return cur.rowcount
+
+    count = _edit(_logout_all)
+    # After the transaction: cleared any earlier, another request could put a session that is about
+    # to be deleted back into the cache.
+    admin.forget_all()
+    return jsonify({"ok": True, "sessions": count})
+
+
 @bp.get("/me")
 @require_admin
 def me():
@@ -118,14 +139,20 @@ def overview():
     with db.connection() as conn:
         with conn.cursor() as cur:
             release = fonts.latest_release(cur)
-            fb_bytes = feedback_db.table_bytes(cur)
+            config_row = app_config.get(cur)
+            fb_bytes = feedback_db.data_bytes(cur)
             cur.execute("SELECT count(*) FROM feedback WHERE status = 'new'")
             new_feedback = int(cur.fetchone()[0])
     status = cache.status()
+    fonts_version = release["version"] if release else None
     return jsonify({
-        "fonts_version": release["version"] if release else None,
+        "fonts_version": fonts_version,
+        "app_config_updated_at": config_row["updated_at"],
         "cache": status,
-        "cache_consistent": status["loaded"] and status["fonts_version"] == (release["version"] if release else None),
+        # Both halves of the copy: a font list publish and an app config save each reload it, and
+        # either reload can fail on its own.
+        "cache_consistent": (status["loaded"] and status["fonts_version"] == fonts_version
+                             and status["app_config_updated_at"] == config_row["updated_at"]),
         "feedback_table_mb": round(fb_bytes / 1024 / 1024, 2),
         "feedback_table_limit_mb": config.get().feedback_table_limit_mb,
         "new_feedback": new_feedback,
@@ -174,14 +201,18 @@ def delete_font(font_id: int):
 @bp.post("/fonts/<int:font_id>/file")
 @require_admin
 def upload_font_file(font_id: int):
-    """Body: the raw .otf.gz from tools/reduce_font.py (Content-Type: application/gzip). Streamed to the
+    """Body: the raw .otf.gz made by the font-reducing tool (Content-Type: application/gzip). Streamed to the
     fonts repository's GitHub Release without being kept in memory (github_release.py)."""
     if _edit(fonts.get, font_id) is None:
         return _error(404, "not_found", "找不到這個字體")
     length = request.content_length or 0
     cfg = config.get()
     info = github_release.upload(request.stream, length, font_id, cfg.fonts_repo, cfg.github_token)
-    _edit(fonts.set_file, font_id, info)
+    asset_id = info.pop("asset_id", None)
+    if not _edit(fonts.set_file, font_id, info):
+        # The font was deleted while its file was on the way: nothing will ever list this file.
+        github_release.delete_asset(asset_id, cfg.fonts_repo, cfg.github_token)
+        return _error(404, "not_found", "上傳期間這個字體被刪除了，檔案沒有保留")
     return jsonify(info)
 
 
@@ -205,8 +236,8 @@ def get_app_config():
 @require_admin
 def put_app_config():
     _edit(app_config.update, _body(), g.admin_email)
-    _reload_cache()
-    return jsonify(_edit(app_config.get))
+    reloaded = _reload_cache()
+    return jsonify({**_edit(app_config.get), "cache_reloaded": reloaded})
 
 
 # ── Feedback ──────────────────────────────────────────────────
@@ -215,6 +246,8 @@ def put_app_config():
 @require_admin
 def list_feedback():
     filters = {k: request.args.get(k, "").strip() for k in ("kind", "status", "app_version", "device_model")}
+    if textutil.contains(filters, textutil.UNSTORABLE):
+        return _error(400, "invalid", "篩選條件有無法處理的字元")
     try:
         page = max(int(request.args.get("page", "1")), 1)
     except ValueError:
@@ -230,20 +263,14 @@ def list_feedback():
 @bp.get("/feedback/<uuid:feedback_id>")
 @require_admin
 def get_feedback(feedback_id):
+    # Opening a report shows its email and logs: recorded (only the report's id, never the email).
+    g.audit_read = True
     item = _edit(feedback_db.get, str(feedback_id))
     if item is None:
         return _error(404, "not_found", "找不到這則意見回饋")
-    attachment = item.pop("attachment")
-    item["logs"] = None
-    if attachment is not None:
-        try:
-            raw = payload.gunzip_limited(bytes(attachment), 4 * 1024 * 1024)
-            try:
-                item["logs"] = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                item["logs"] = {"text": raw.decode("utf-8", errors="replace")}
-        except payload.PayloadError:
-            item["logs"] = {"text": "（記錄檔解不開）"}
+    # A report stored before submit checked the bundle is shown as text when it can't be shown as JSON,
+    # so it can still be opened and deleted (shared.feedback_logs).
+    item["logs"] = feedback_logs.for_console(item.pop("attachment"), 4 * 1024 * 1024)
     return jsonify(item)
 
 
@@ -304,7 +331,7 @@ def add_admin():
 @require_admin
 def remove_admin(email: str):
     email = normalize_email(email)
-    if email is None:
+    if email is None or textutil.UNSTORABLE.search(email):
         return _error(400, "invalid", "Email 格式不對")
     if email == config.get().first_admin_email:
         return _error(400, "invalid", "第一位管理員由環境變數設定，不能在這裡移除")

@@ -11,19 +11,18 @@ import base64
 import binascii
 import json
 import re
-import threading
 
 from flask import Blueprint, jsonify, request
 from psycopg.types.json import Jsonb
 
-from shared import google_auth, payload, timeutil
+from shared import feedback_logs, google_auth, payload, timeutil
 from shared.quota import DailyCounter
-from shared.textutil import graphemes
+from shared.textutil import graphemes, too_deep
 
 from . import cache, config, db, latest_release
 from . import feedback as feedback_db
 from . import textutil
-from .auth import app_pass, rejections
+from .auth import passes, rejections
 from .textutil import parse_version
 
 bp = Blueprint("note_api", __name__)
@@ -40,14 +39,13 @@ DESCRIPTION_MAX_CHARS = 1000
 # in memory first so retries can't keep waking the database (3 new + 5 resends a day fits easily).
 FEEDBACK_ATTEMPTS_PER_DAY = 20
 
+# Signing out of all devices writes the database; a real account signs in again for each one, and this
+# caps how often in a day (in memory, before the write).
+REVOKE_ATTEMPTS_PER_DAY = 10
+
 check_quota = DailyCounter(lambda: config.get().daily_check_limit)
 feedback_attempts = DailyCounter(lambda: FEEDBACK_ATTEMPTS_PER_DAY)
-
-# Decompressing and parsing a log bundle (up to 4 MiB of JSON, which can be over a million objects) is
-# the costliest thing an ordinary signed-in account can make the server do: only one runs at a time,
-# so many accounts at once can't take every thread and the memory of the whole process (all apps).
-_attachment_parsing = threading.BoundedSemaphore(1)
-ATTACHMENT_WAIT_SECONDS = 30
+revoke_attempts = DailyCounter(lambda: REVOKE_ATTEMPTS_PER_DAY)
 
 PLATFORMS = ("android", "ios")
 _UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
@@ -61,9 +59,10 @@ def authenticate():
     """For endpoints that need a signed-in user: (claims, None) or (None, error response).
 
     Only our own pass is accepted, never a raw Google ID token: a request without a pass must not
-    make the server fetch Google's keys.
+    make the server fetch Google's keys. A pass issued before the account signed out of all devices is
+    refused like an expired one (auth.passes; checked in memory).
     """
-    claims = app_pass.verify(config.get().session_secret, google_auth.extract_bearer_token(request))
+    claims = passes.verify(google_auth.extract_bearer_token(request))
     if claims is None:
         rejections.note("invalid pass")
         return None, _error(401, "invalid_token", "登入已過期，請重新登入")
@@ -83,8 +82,28 @@ def session():
     if claims is None:
         rejections.note("invalid Google token")
         return _error(401, "invalid_token", "Google 登入憑證無效或已過期，請重新登入")
-    token, exp = app_pass.issue(cfg.session_secret, claims["sub"], claims["email"])
+    # A Google ID token issued before the account signed out of all devices (another phone may still
+    # hold one, valid for an hour) gets no pass. Signing in again for real gets a new one from Google.
+    issued = passes.issue(claims["sub"], claims["email"], google_iat=claims.get("iat"))
+    if issued is None:
+        rejections.note("signed out everywhere since the Google token")
+        return _error(401, "invalid_token", "這個帳號已登出所有裝置，請重新登入")
+    token, exp = issued
     return jsonify({"token": token, "expires_at": exp})
+
+
+@bp.post("/api/v1/session/revoke-all")
+def revoke_all():
+    """Signs this account out of every device: every pass issued to it until now, the one sending this
+    included, gets 401 from now on. Signing in again gives a pass that works. Takes no body."""
+    claims, err = authenticate()
+    if err:
+        return err
+    if not revoke_attempts.try_take(claims["sub"]):
+        rejections.note("revoke-all attempts")
+        return _error(429, "daily_limit", "今天的操作次數已達上限，明天會自動恢復")
+    passes.revoke(claims["sub"])
+    return jsonify({"status": "ok"})
 
 
 @bp.post("/api/v1/check")
@@ -144,10 +163,11 @@ def check():
         result["fonts"] = {"status": "up_to_date", "version": release["version"]}
     else:
         result["fonts"] = {"status": "updated", "version": release["version"], "content": release["content"]}
-    if claims.get("renew"):
-        # The pass is over 30 days old: hand out a fresh one, so active users never reach expiry.
-        result["session_token"], result["session_expires_at"] = app_pass.issue(
-            config.get().session_secret, claims["sub"], claims["email"])
+    renewed = passes.renew(claims) if claims.get("renew") else None
+    if renewed:
+        # The pass is over 30 days old: hand out a fresh one, so active users never reach expiry. None when
+        # the account signed out of all devices while this request ran.
+        result["session_token"], result["session_expires_at"] = renewed
     return jsonify(result)
 
 
@@ -156,43 +176,6 @@ def _short_text(body: dict, key: str, max_len: int) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > max_len:
         raise payload.PayloadError(f"{key} 的格式不對")
     return value.strip()
-
-
-def _no_constant(name: str):
-    raise ValueError(f"{name} is not JSON")
-
-
-def _check_log_bundle(raw: bytes) -> None:
-    """The decompressed attachment must be what the app builds (feedback_service.dart _logBundle):
-    a JSON object whose "logs" is a list of objects. Anything else would be stored and then fail to
-    open in the admin console (a 500 for nesting too deep to parse, a broken page for a wrong shape).
-    The other keys (logcat, exit_reasons, native_crash) are shown as they are, so they aren't checked.
-
-    ★ The app deletes a queued report that gets a 400, so this must never refuse what the app sends."""
-    try:
-        bundle = json.loads(raw.decode("utf-8"), parse_constant=_no_constant)
-    # RecursionError: nesting hundreds of thousands deep (a few hundred bytes once gzipped).
-    # ValueError covers bad JSON, NaN/Infinity (Dart's jsonEncode never writes them) and integers past
-    # Python's 4300-digit limit.
-    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
-        raise payload.PayloadError("記錄檔的格式不對") from exc
-    logs = bundle.get("logs") if isinstance(bundle, dict) else None
-    if (not isinstance(logs, list) or not all(isinstance(line, dict) for line in logs)
-            or textutil.too_deep(bundle)):
-        raise payload.PayloadError("記錄檔的格式不對")
-
-
-def _check_attachment(attachment: bytes | None) -> None:
-    """Decompresses and checks the log bundle, one at a time (_attachment_parsing)."""
-    if attachment is None:
-        return
-    if not _attachment_parsing.acquire(timeout=ATTACHMENT_WAIT_SECONDS):
-        # 503, not 400: the app keeps the report queued and sends it again later.
-        raise payload.PayloadError("暫時無法處理，請稍後再試", 503, "busy")
-    try:
-        _check_log_bundle(payload.gunzip_limited(attachment, ATTACHMENT_MAX_DECOMPRESSED))
-    finally:
-        _attachment_parsing.release()
 
 
 def _parse_feedback(body) -> dict:
@@ -218,8 +201,8 @@ def _parse_feedback(body) -> dict:
     if parse_version(body.get("app_version")) is None:
         raise payload.PayloadError("App 版本的格式不對")
     snapshot = body.get("snapshot")
-    # The depth first: json.dumps itself fails on nesting deep enough (textutil.MAX_JSON_DEPTH).
-    if (not isinstance(snapshot, dict) or textutil.too_deep(snapshot)
+    # The depth first: json.dumps itself fails on nesting deep enough (shared.textutil.MAX_JSON_DEPTH).
+    if (not isinstance(snapshot, dict) or too_deep(snapshot)
             or len(json.dumps(snapshot, ensure_ascii=False).encode()) > SNAPSHOT_MAX_BYTES):
         raise payload.PayloadError("快照的格式不對或太大")
 
@@ -236,7 +219,7 @@ def _parse_feedback(body) -> dict:
             raise payload.PayloadError("記錄檔的格式不對") from exc
         if len(attachment) > ATTACHMENT_MAX_COMPRESSED:
             raise payload.PayloadError("記錄檔太大", 413, "too_large")
-        # Its content is checked by _check_attachment, after the attempt has been counted.
+        # Its content is checked by feedback_logs.check_attachment, after the attempt has been counted.
 
     return {
         "id": fid,
@@ -279,7 +262,7 @@ def submit_feedback():
         rejections.note("feedback attempts")
         return _error(429, "daily_limit", "今天的意見回饋已達上限，明天會自動恢復")
     try:
-        _check_attachment(row["attachment"])
+        feedback_logs.check_attachment(row["attachment"], ATTACHMENT_MAX_DECOMPRESSED)
     except payload.PayloadError as exc:
         return _error(exc.status, exc.code, str(exc))
     email = claims["email"]

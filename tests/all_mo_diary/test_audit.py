@@ -112,3 +112,33 @@ def test_a_failed_audit_write_does_not_fail_the_request(diary, monkeypatch):
 
     monkeypatch.setattr(auth.audit, "record", boom)
     assert diary.put(f"{ADMIN}/app-config", json={"announcement": "x"}, headers=admin).status_code == 200
+
+
+def test_opening_a_feedback_report_is_recorded_without_the_address(diary):
+    import uuid
+
+    from tests.all_mo_diary.conftest import pass_for
+
+    fid = str(uuid.uuid4())
+    report = {"id": fid, "kind": "suggestion", "description": "很好用", "device_time": "2026-11-11T12:00:00+08:00",
+              "install_id": str(uuid.uuid4()), "app_version": "0.1.0", "build_number": "10",
+              "device_model": "Pixel", "os_version": "Android 15", "snapshot": {"diaries": 3}}
+    assert diary.post("/all-mo-diary/api/v1/feedback", json=report,
+                      headers=pass_for("u1", "user@example.com")).status_code == 201
+    admin = admin_headers(diary)
+    assert diary.get(f"{ADMIN}/feedback", headers=admin).status_code == 200    # the list: not recorded
+    assert diary.get(f"{ADMIN}/feedback/{fid}", headers=admin).status_code == 200
+    missing = str(uuid.uuid4())
+    assert diary.get(f"{ADMIN}/feedback/{missing}", headers=admin).status_code == 404
+
+    rows = _rows(diary, admin)
+    got = [(r["actor"], r["action"], r["target"], r["result"]) for r in rows[:2]]
+    assert got == [
+        ("admin@example.com", "diary_admin.get_feedback", f"feedback_id={missing}", "failed"),
+        ("admin@example.com", "diary_admin.get_feedback", f"feedback_id={fid}", "ok"),
+    ]
+    assert rows[2]["action"] == "diary_admin.login"
+    assert "user@example.com" not in str(rows) and "很好用" not in str(rows)
+    # Without a session nothing is read and nothing is recorded.
+    assert diary.get(f"{ADMIN}/feedback/{fid}").status_code == 401
+    assert len(_rows(diary, admin)) == len(rows)

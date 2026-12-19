@@ -23,6 +23,8 @@
     feedback          意見回饋(含診斷記錄),最長保留 90 天
     admin_audit_log   後台的操作紀錄(shared.audit_log 建的表,只記時間、帳號、動作、對象與結果;
                       不記內容、token 與 IP),保留 180 天
+    app_pass_revocations  按過「登出所有裝置」的帳號:帳號編號加了金鑰的雜湊與時間點
+                      (shared.pass_revocations 建的表),超過通行證效期就刪
 
 ★ ID 永遠不可改、不可刪、不可重用。分組、食材、單位的 ID 用
   IDENTITY 產生,序號只會往上,刪掉的草稿 ID 也不會再出現;發布過的項目不能刪,
@@ -36,7 +38,7 @@ from pathlib import Path
 
 from psycopg.types.json import Jsonb
 
-from shared import admin_auth, audit_log
+from shared import admin_auth, audit_log, pass_revocations
 from shared.database import Database
 
 from . import config, export_formats
@@ -200,6 +202,7 @@ def _create_tables(cur) -> None:
     # 後台 session 只存 token 的雜湊;還存原文的舊表會先清空改名(管理員重新登入一次)。
     cur.execute(admin_auth.upgrade_sessions_sql("sessions"))
     cur.execute(admin_auth.sessions_schema_sql("sessions"))
+    cur.execute(pass_revocations.schema_sql("app_pass_revocations"))
     cur.execute("INSERT INTO app_config (id) VALUES (true) ON CONFLICT DO NOTHING")
     _seed(cur, "food_list")
     _seed(cur, "units")

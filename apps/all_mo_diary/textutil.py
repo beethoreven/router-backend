@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 
-_VERSION = re.compile(r"^(\d{1,2})\.(\d{1,2})\.(\d{1,2})$")
+_VERSION = re.compile(r"([0-9]{1,2})\.([0-9]{1,2})\.([0-9]{1,2})")
 
 # Lone surrogates: JSON allows "\ud800", which parses but isn't valid UTF-8, so a response holding one
 # can't be written.
@@ -21,7 +21,7 @@ def parse_version(text: object) -> tuple[int, int, int] | None:
     """App version x.y.z → (x, y, z); None when malformed."""
     if not isinstance(text, str):
         return None
-    m = _VERSION.match(text)
+    m = _VERSION.fullmatch(text)  # not "^…$": that also accepts a trailing line break
     return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
 
 

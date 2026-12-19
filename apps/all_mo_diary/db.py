@@ -11,7 +11,7 @@ so connections are rare.
 
 from __future__ import annotations
 
-from shared import admin_auth, audit_log
+from shared import admin_auth, audit_log, pass_revocations
 from shared.database import Database
 
 from . import config
@@ -84,6 +84,7 @@ def _create_tables(cur) -> None:
     cur.execute(audit_log.schema_sql("admin_audit_log"))
     cur.execute(admin_auth.upgrade_sessions_sql("admin_sessions"))
     cur.execute(admin_auth.sessions_schema_sql("admin_sessions"))
+    cur.execute(pass_revocations.schema_sql("app_pass_revocations"))
     # CREATE TABLE IF NOT EXISTS leaves a table that already exists as it is, so a column added to
     # SCHEMA is also added here for databases whose table was created without it.
     cur.execute("ALTER TABLE fonts ADD COLUMN IF NOT EXISTS attribution TEXT NOT NULL DEFAULT ''")

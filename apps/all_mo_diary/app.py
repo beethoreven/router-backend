@@ -15,11 +15,14 @@ from shared/ (auth.py and db.py say which pieces).
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
+
+from flask import jsonify
 
 from router.settings import AppSettings
 from shared.flask_app import allow_cors, new_app
 
-from . import admin_routes, cache, config, routes
+from . import admin_routes, cache, config, db, routes
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +43,24 @@ def create_app(settings: AppSettings):
 
     app.register_blueprint(routes.bp)
     app.register_blueprint(admin_routes.bp)
+
+    @app.get("/ready")
+    def ready():
+        """Whether the cache has loaded. It loads from the database, so a loaded cache means the
+        database answered (for checking a deployment).
+
+        ★ No sign-in needed here, so it never touches the database itself: otherwise anyone calling
+          it repeatedly could keep the database awake and use up its free hours. The first request
+          after a start may answer 503: it is the one that starts the background load.
+        """
+        status = cache.status()
+        last = db.database.last_ok
+        return jsonify({
+            "ok": status["loaded"],
+            "cache": status,
+            "database_configured": bool(config.get().database_url),
+            "database_last_ok": datetime.fromtimestamp(last, timezone.utc).isoformat() if last else None,
+        }), 200 if status["loaded"] else 503
 
     if cfg.start_cache_loader:
         app.before_request(cache.public.start_background_loader)

@@ -146,7 +146,10 @@ def test_unverified_email_is_rejected_and_email_is_lowercased(monkeypatch):
     assert google_auth.verify(GOOD_SHAPE, "cid") is None
     monkeypatch.setattr(id_token, "verify_oauth2_token",
                         lambda *a, **k: {"sub": 1, "email": " A@B.C ", "email_verified": True})
-    assert google_auth.verify(GOOD_SHAPE, "cid") == {"sub": "1", "email": "a@b.c"}
+    assert google_auth.verify(GOOD_SHAPE, "cid") == {"sub": "1", "email": "a@b.c", "iat": None}
+    monkeypatch.setattr(id_token, "verify_oauth2_token",
+                        lambda *a, **k: {"sub": "1", "email": "a@b.c", "email_verified": True, "iat": 1_800_000_000})
+    assert google_auth.verify(GOOD_SHAPE, "cid")["iat"] == 1_800_000_000
 
 
 def test_fetching_googles_keys_has_a_short_timeout(monkeypatch):
@@ -160,3 +163,50 @@ def test_fetching_googles_keys_has_a_short_timeout(monkeypatch):
     with pytest.raises(google_exceptions.TransportError):
         google_auth._google_request("https://www.googleapis.com/oauth2/v1/certs")
     assert seen["timeout"] == google_auth.FETCH_TIMEOUT_SECONDS
+
+
+def test_verify_with_issue_time_adds_only_the_issue_time():
+    token, _ = ALL_MO_DIARY.issue("k", "sub-1", "a@b.c", now=1_000_000.9)
+    assert ALL_MO_DIARY.verify_with_issue_time("k", token, now=1_000_010) == {
+        "sub": "sub-1", "email": "a@b.c", "iat": 1_000_000, "renew": False}
+    assert ALL_MO_DIARY.verify("k", token, now=1_000_010) == {"sub": "sub-1", "email": "a@b.c", "renew": False}
+    assert ALL_MO_DIARY.verify_with_issue_time("other", token, now=1_000_010) is None
+
+
+# ── Shapes match whole: "^…$" also accepted a trailing line break ──
+
+def test_a_trailing_line_break_is_not_part_of_any_shape(monkeypatch):
+    from google.oauth2 import id_token
+
+    from shared import audit_log, pass_revocations
+
+    sessions = AdminSessions(purpose=b"all-mo-diary:admin-session:v1", secret=lambda: "vector-secret",
+                             idle_days=lambda: 90)
+    token = RANDOM_PART + "603c1e27b36befd39d7adc13"
+    assert sessions.looks_valid(token) and not sessions.looks_valid(token + "\n")
+
+    monkeypatch.setattr(id_token, "verify_oauth2_token", lambda *a, **k: pytest.fail("should not verify"))
+    assert google_auth.verify(GOOD_SHAPE + "\n", "cid") is None
+
+    for build in (
+        lambda: AdminSessions(purpose=b"x", secret=lambda: "s", idle_days=lambda: 90, table="sessions\n"),
+        lambda: audit_log.schema_sql("admin_audit_log\n"),
+        lambda: pass_revocations.schema_sql("app_pass_revocations\n"),
+        lambda: AppPass(prefix="amd1.\n", purpose=b"x"),
+    ):
+        with pytest.raises(ValueError):
+            build()
+
+
+def test_what_the_apps_and_consoles_send_still_passes():
+    """The real values: admin session tokens (hex), Google ID tokens (base64url JWT), the apps' table names,
+    pass prefixes and admin emails."""
+    from shared import audit_log, pass_revocations
+
+    for prefix in ("akn1.", "amd1.", "mff1."):
+        AppPass(prefix=prefix, purpose=b"x")
+    for table in ("admin_sessions", "sessions"):
+        AdminSessions(purpose=b"x", secret=lambda: "s", idle_days=lambda: 90, table=table)
+    audit_log.schema_sql("admin_audit_log")
+    pass_revocations.schema_sql("app_pass_revocations")
+    assert normalize_email("Admin.Name+tag@Example.co.uk") == "admin.name+tag@example.co.uk"

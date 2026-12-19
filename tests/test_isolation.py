@@ -25,6 +25,7 @@ SHARED = ROOT / "shared"
 PROCESS_WIDE = {
     ("google_auth.py", "_google_request"),  # cache of Google's public keys: the same keys for every app
     ("database.py", "_process_slots"),      # the process-wide connection cap across all apps
+    ("feedback_logs.py", "_parsing"),       # one feedback log bundle parsed at a time across all apps
 }
 
 

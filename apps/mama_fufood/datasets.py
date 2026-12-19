@@ -157,6 +157,15 @@ def _next_sort(cur, table: str, where: str = "", args: tuple = ()) -> int:
     return cur.fetchone()[0]
 
 
+def _publish_lock(cur, dataset: str) -> None:
+    """發布與刪除草稿排隊(同一個資料集;交易結束才放開)。
+
+    不排隊的話:刪除先看到「還沒發布」,發布在這時把它放進新版本並標成已發布,刪除接著把它刪掉;
+    或者刪除在發布讀完草稿之後才完成,新版本裡就有一個資料表已經沒有的項目。兩種都會讓下一次發布
+    少掉一個已經發出去的 ID(ID 不可刪,App 也會拒收 ID 消失的資料)。"""
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"mama-fufood:publish:{dataset}",))
+
+
 def _require(cur, table: str, item_id: int, label: str) -> dict:
     cur.execute(f"SELECT published FROM {table} WHERE id = %s", (item_id,))
     row = cur.fetchone()
@@ -197,12 +206,13 @@ def update_group(cur, group_id: int, data: dict) -> None:
 
 
 def delete_group(cur, group_id: int) -> None:
+    _publish_lock(cur, "food_list")
     if _require(cur, "food_groups", group_id, "分組")["published"]:
         raise EditError("發布過的分組不能刪除，只能停用")
     cur.execute("SELECT 1 FROM foods WHERE group_id = %s LIMIT 1", (group_id,))
     if cur.fetchone():
         raise EditError("分組裡還有食材，不能刪除")
-    cur.execute("DELETE FROM food_groups WHERE id = %s", (group_id,))
+    cur.execute("DELETE FROM food_groups WHERE id = %s AND NOT published", (group_id,))
 
 
 def create_food(cur, data: dict) -> int:
@@ -233,9 +243,10 @@ def update_food(cur, food_id: int, data: dict) -> None:
 
 
 def delete_food(cur, food_id: int) -> None:
+    _publish_lock(cur, "food_list")
     if _require(cur, "foods", food_id, "食材")["published"]:
         raise EditError("發布過的食材不能刪除，只能停用")
-    cur.execute("DELETE FROM foods WHERE id = %s", (food_id,))
+    cur.execute("DELETE FROM foods WHERE id = %s AND NOT published", (food_id,))
 
 
 def create_unit(cur, data: dict) -> int:
@@ -272,12 +283,13 @@ def update_unit(cur, unit_id: int, data: dict) -> None:
 
 
 def delete_unit(cur, unit_id: int) -> None:
+    _publish_lock(cur, "units")
     if _require(cur, "units", unit_id, "單位")["published"]:
         raise EditError("發布過的單位不能刪除，只能停用")
     cur.execute("SELECT is_default FROM units WHERE id = %s", (unit_id,))
     if cur.fetchone()[0]:
         raise EditError("預設單位不能刪除")
-    cur.execute("DELETE FROM units WHERE id = %s", (unit_id,))
+    cur.execute("DELETE FROM units WHERE id = %s AND NOT published", (unit_id,))
 
 
 def _update(cur, table: str, item_id: int, fields: dict) -> None:
@@ -293,7 +305,7 @@ def publish(cur, dataset: str, by: str) -> str:
     """發布草稿,回傳新的版本號。內容和上一版完全一樣時不發布。"""
     if dataset not in DATASETS:
         raise EditError(f"沒有這個資料集：{dataset}")
-    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"mama-fufood:publish:{dataset}",))
+    _publish_lock(cur, dataset)
     content = build_content(cur, dataset)
     errors = validate_content(dataset, content)
     if errors:

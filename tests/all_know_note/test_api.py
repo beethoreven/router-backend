@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import gzip
+import json
 import time
 import uuid
 
@@ -64,6 +65,15 @@ def test_old_pass_is_renewed(client):
     body = _check(client, headers=old).get_json()
     assert body["session_token"].startswith("akn1.") and body["session_expires_at"] > time.time()
     assert "session_token" not in _check(client).get_json()
+
+
+def test_check_tells_the_server_time(client):
+    """Every daily check answers with the server's clock (the app's 30-day trash uses it)."""
+    from datetime import datetime, timedelta
+
+    body = _check(client).get_json()
+    sent = datetime.fromisoformat(body["server_time"])
+    assert sent.tzinfo is not None and abs(datetime.now(sent.tzinfo) - sent) < timedelta(minutes=1)
 
 
 # ── Fonts (admin) → check ─────────────────────────────────────
@@ -372,6 +382,7 @@ def test_feedback_attachment_that_the_console_could_not_show_is_400(client, raw)
     (b'{"logs": [{"a": ' + b"[" * 60_000 + b"]" * 60_000 + b"}]}", "text"),  # 500 too: jsonify gave up
     (b'[1, 2]', "text"),                          # valid JSON that isn't an object
     (b'{"logs": [{"a": ' + b"1" * 5000 + b"}]}", "text"),  # a ValueError past the 4300-digit limit
+    (b'{"logs": [{"a": NaN}]}', "text"),          # jsonify would write NaN, which the browser can't parse
     (b'{"logs": "x"}', "dict"),                   # an object is passed on as is; the console copes
 ])
 def test_admin_can_open_a_report_stored_before_the_submit_check(client, raw, shown):
@@ -389,6 +400,8 @@ def test_admin_can_open_a_report_stored_before_the_submit_check(client, raw, sho
     admin = admin_headers(client)
     resp = client.get(f"{ADMIN}/feedback/{fid}", headers=admin)
     assert resp.status_code == 200
+    # Strict JSON, as the browser parses it: no NaN or Infinity.
+    json.loads(resp.get_data(as_text=True), parse_constant=lambda name: pytest.fail(f"{name} in the answer"))
     logs = resp.get_json()["logs"]
     if shown == "text":
         assert set(logs) == {"text"} and logs["text"].startswith(raw[:5].decode())
@@ -582,16 +595,17 @@ def test_feedback_attachment_is_checked_after_the_attempt_is_counted(client):
 
 
 def test_feedback_attachment_waits_its_turn_and_is_503_when_it_can_t(client, monkeypatch):
-    """One bundle is unpacked at a time; 503 (not 400) keeps the report queued in the app."""
-    from apps.all_know_note import routes
+    """One bundle is unpacked at a time in the whole process, whichever app it came to (here: another
+    app holds the slot); 503 (not 400) keeps the report queued in the app."""
+    from shared import feedback_logs
 
-    monkeypatch.setattr(routes, "ATTACHMENT_WAIT_SECONDS", 0.05)
-    assert routes._attachment_parsing.acquire(timeout=1)
+    monkeypatch.setattr(feedback_logs, "WAIT_SECONDS", 0.05)
+    assert feedback_logs._parsing.acquire(timeout=1)
     try:
         resp = client.post(FEEDBACK, json=_feedback(kind="problem", attachment=_gz64(APP_LOG_BUNDLE)),
                            headers=pass_for("u-busy"))
     finally:
-        routes._attachment_parsing.release()
+        feedback_logs._parsing.release()
     assert resp.status_code == 503 and resp.get_json()["code"] == "busy"
     resp = client.post(FEEDBACK, json=_feedback(kind="problem", attachment=_gz64(APP_LOG_BUNDLE)),
                        headers=pass_for("u-busy"))
@@ -603,3 +617,15 @@ def test_a_body_with_a_huge_integer_is_400_not_500(client):
                        content_type="application/json", headers=pass_for())
     assert resp.status_code == 400
 
+
+
+
+def test_a_log_bundle_with_a_lone_surrogate_is_kept_and_opens_as_text(client):
+    """Dart writes half an emoji as "\\ude00". Refused, the app would delete the report (400); stored,
+    the console used to get a 500 opening it (jsonify can't encode it)."""
+    from tests.shared.test_feedback_logs import BUNDLE_WITH_LONE_SURROGATE
+
+    report = _feedback(kind="problem", attachment=_gz64(BUNDLE_WITH_LONE_SURROGATE))
+    assert client.post(FEEDBACK, json=report, headers=pass_for()).status_code == 201
+    resp = client.get(f"{ADMIN}/feedback/{report['id']}", headers=admin_headers(client))
+    assert resp.status_code == 200 and "\\ude00" in resp.get_json()["logs"]["text"]
