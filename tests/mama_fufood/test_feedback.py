@@ -354,3 +354,16 @@ def test_attachment_waits_its_turn_and_is_503_when_it_can_t(client, db, monkeypa
     resp = client.post("/api/v1/feedback", json=_feedback(kind="problem", attachment=_gz64(APP_LOG_BUNDLE)),
                        headers=pass_headers("u-busy"))
     assert resp.status_code == 201
+
+
+@pytest.mark.parametrize("key", ["id", "install_id", "app_version"])
+def test_a_trailing_line_break_is_not_part_of_an_id_or_version(client, db, key):
+    body = _feedback()
+    body[key] += "\n"
+    assert client.post("/api/v1/feedback", json=body, headers=pass_headers()).status_code == 400
+
+
+@pytest.mark.parametrize("version", ["1.0.0\n", "１.0.0", "1.0.٠"])
+def test_a_version_is_ascii_digits_only(client, db, version):
+    body = {"app_version": version, "platform": "android", "datasets": {"food_list": {"version": None, "formats": [1]}}}
+    assert client.post("/api/v1/check", json=body, headers=pass_headers()).status_code == 400

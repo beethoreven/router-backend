@@ -151,3 +151,19 @@ def test_google_unreachable_is_503_not_401(client, monkeypatch):
     assert resp.status_code == 503 and resp.get_json()["code"] == "auth_unavailable"
     resp = client.post("/api/admin/login", json={"credential": "tok:a:admin@example.com"})
     assert resp.status_code == 503
+
+
+def test_sign_in_without_a_client_id_says_not_configured(mama_fufood_env, monkeypatch):
+    """沒設 GOOGLE_CLIENT_ID 時是「還沒設定」(503),不是每個人都收到「登入憑證無效」(401)。"""
+    from router.dispatcher import Mount
+    from router.root import build
+    from shared import google_auth
+    from tests.mama_fufood.conftest import fake_verify
+
+    monkeypatch.setattr(google_auth, "verify", fake_verify)
+    env = {k: v for k, v in mama_fufood_env.items() if k != "MAMA_FUFOOD__GOOGLE_CLIENT_ID"}
+    client = build(mounts=(Mount("mama-fufood", "apps.mama_fufood.app:create_app"),), environ=env).test_client()
+    resp = client.post("/mama-fufood/api/v1/session", headers={"Authorization": "Bearer tok:u:a@example.com"})
+    assert resp.status_code == 503 and resp.get_json()["code"] == "not_configured"
+    resp = client.post("/mama-fufood/api/admin/login", json={"credential": "tok:a:admin@example.com"})
+    assert resp.status_code == 503 and resp.get_json()["code"] == "not_configured"

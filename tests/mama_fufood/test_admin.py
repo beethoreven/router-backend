@@ -222,3 +222,26 @@ def test_system_page_sees_a_stale_app_config_in_the_cache(client, admin_token, m
     monkeypatch.setattr(cache.public, "reload", reload)
     assert client.post("/api/admin/cache/reload", headers=h).status_code == 200
     assert client.get("/api/admin/overview", headers=h).get_json()["cache_consistent"] is True
+
+
+def test_a_failed_cache_reload_is_reported_not_taken_for_a_failed_save(client, admin_token, monkeypatch):
+    """App 版本設定已經寫進資料庫,只是快取沒更新:不能當成儲存失敗,要回報出去讓後台提醒。"""
+    from apps.mama_fufood import cache
+
+    h = admin_headers(admin_token)
+    assert client.put("/api/admin/app-config", json={"force_reason": "一"}, headers=h).get_json()["cache_reloaded"] is True
+    reload = cache.public.reload
+
+    def down():
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(cache.public, "reload", down)
+    saved = client.put("/api/admin/app-config", json={"min_app_version": "9.0.0", "force_reason": "二"}, headers=h)
+    assert saved.status_code == 200
+    assert saved.get_json()["force_reason"] == "二" and saved.get_json()["cache_reloaded"] is False
+    body = {"app_version": "1.0.0", "platform": "android", "datasets": {"food_list": {"version": None, "formats": [1]}}}
+    assert client.post("/api/v1/check", json=body, headers=pass_headers()).get_json()["force_update"] is False, \
+        "快取還是舊的"
+    monkeypatch.setattr(cache.public, "reload", reload)
+    assert client.post("/api/admin/cache/reload", headers=h).status_code == 200
+    assert client.post("/api/v1/check", json=body, headers=pass_headers()).get_json()["force_update"] is True

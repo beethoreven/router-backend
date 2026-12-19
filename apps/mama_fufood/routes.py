@@ -58,7 +58,8 @@ _convert_slot = threading.BoundedSemaphore(1)
 
 PLATFORMS = ("android", "ios")
 
-_UUID4 = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+# 用 fullmatch,不用「^…$」:後者連結尾多一個換行也會通過。
+_UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
 
 def _error(status: int, code: str, message: str, **extra):
@@ -86,8 +87,9 @@ def session():
 
     伺服器不保存任何東西:通行證本身帶著帳號編號、Email 與到期時間,用簽章防偽造。
     """
-    if not secret():
-        return _error(503, "not_configured", "後端還沒設定 SESSION_SECRET")
+    if not secret() or not config.get().google_client_id:
+        # 沒設定就說沒設定(503),不要讓每個人都收到「登入憑證無效」(401)。
+        return _error(503, "not_configured", "後端還沒設定登入")
     claims = google_auth.verify(google_auth.extract_bearer_token(request), config.get().google_client_id)
     if claims is None:
         rejections.note("無效憑證")
@@ -221,7 +223,7 @@ def _parse_feedback(body) -> dict:
     if textutil.contains(body, textutil.UNSTORABLE):
         raise payload.PayloadError("內容有無法處理的字元，請刪掉特殊符號後再送出")
     fid = body.get("id")
-    if not isinstance(fid, str) or not _UUID4.match(fid):
+    if not isinstance(fid, str) or not _UUID4.fullmatch(fid):
         raise payload.PayloadError("意見回饋編號的格式不對")
     kind = body.get("kind")
     if kind not in feedback_db.KINDS:
@@ -232,7 +234,7 @@ def _parse_feedback(body) -> dict:
     if graphemes(description) > DESCRIPTION_MAX_CHARS:
         raise payload.PayloadError(f"描述最多 {DESCRIPTION_MAX_CHARS} 字")
     install_id = body.get("install_id")
-    if not isinstance(install_id, str) or not _UUID4.match(install_id):
+    if not isinstance(install_id, str) or not _UUID4.fullmatch(install_id):
         raise payload.PayloadError("安裝 ID 的格式不對")
     if parse_version(body.get("app_version")) is None:
         raise payload.PayloadError("App 版本的格式不對")

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re as _re
 
-_VERSION = _re.compile(r"^(\d{1,2})\.(\d{1,2})\.(\d)$")
+# 用 fullmatch,不用「^…$」:後者連結尾多一個換行也會通過。\d 也會收全形等其他數字,所以寫 [0-9]。
+_VERSION = _re.compile(r"([0-9]{1,2})\.([0-9]{1,2})\.([0-9])")
 
 # 落單的代理字元:JSON 允許 "\ud800" 這種寫法,解析出來卻不是合法的 UTF-8,
 # 寫進資料庫或寫進回應(轉成 UTF-8)時都會失敗。
@@ -20,7 +21,7 @@ def parse_version(text: object) -> tuple[int, int, int] | None:
     """
     if not isinstance(text, str):
         return None
-    m = _VERSION.match(text)
+    m = _VERSION.fullmatch(text)
     return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
 
 

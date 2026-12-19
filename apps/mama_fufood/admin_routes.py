@@ -64,8 +64,8 @@ def login():
 
     操作紀錄也一樣:確認是管理員之後才設 g.audit_actor。隱私權政策寫明網站登入的憑證用完即丟、
     不寫進資料庫,所以非管理員被拒的那一次不能留下 Email(沒有帳號的 403 不會記)。"""
-    if not admin.enabled():
-        return _error(503, "not_configured", "後端還沒設定 SESSION_SECRET")
+    if not admin.enabled() or not config.get().google_client_id:
+        return _error(503, "not_configured", "後端還沒設定登入")
     body = _body()
     claims = google_auth.verify(body.get("credential"), config.get().google_client_id)
     if claims is None:
@@ -240,7 +240,7 @@ def publish(dataset: str):
     try:
         cache.public.reload()
         cache_ok = True
-    except Exception:  # noqa: BLE001 - 資料已經發布;快取晚點由背景或「重新載入快取」補上
+    except Exception:  # noqa: BLE001 - 資料已經發布;舊的快取會一直留著,直到按「重新載入快取」或重啟
         cache_ok = False
     return jsonify({"version": version, "cache_reloaded": cache_ok})
 
@@ -269,11 +269,12 @@ def put_app_config():
     _edit(app_config.update, body, g.admin_email)
     try:
         cache.public.reload()
-    except Exception:  # noqa: BLE001 - 已寫入資料庫;快取晚點補上
-        pass
+        cache_ok = True
+    except Exception:  # noqa: BLE001 - 已寫入資料庫,不能當成儲存失敗;回報出去,後台會提醒去「重新載入快取」
+        cache_ok = False
     with db.connection() as conn:
         with conn.cursor() as cur:
-            return jsonify(app_config.get(cur))
+            return jsonify({**app_config.get(cur), "cache_reloaded": cache_ok})
 
 
 @bp.get("/formats")
