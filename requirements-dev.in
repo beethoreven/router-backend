@@ -5,4 +5,4 @@
 pytest==9.2.0
 # way-for-fun's offline LLM classification CLI (apps/way_for_fun/importers/classify.py) only;
 # it runs on a developer machine and is never installed on Render.
-anthropic==2.18.0
+anthropic==2.22.0
