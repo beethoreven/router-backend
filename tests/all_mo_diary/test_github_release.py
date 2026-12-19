@@ -120,3 +120,41 @@ def test_real_http_request_has_one_plain_content_length(monkeypatch):
     assert seen["length"] == str(len(gz))
     assert seen["body"] == gz
     assert info["font_sha256"] == hashlib.sha256(font).hexdigest()
+
+
+def test_upload_gives_the_asset_id_and_delete_asset_removes_it(fake_github):
+    info = _upload(gzip.compress(b"OTTO" + b"z" * 1000))
+    assert info["asset_id"] == 99
+    github_release.delete_asset(info["asset_id"], "owner/fonts", "token")
+    assert fake_github["deleted"] == ["https://api.github.com/repos/owner/fonts/releases/assets/99"]
+    github_release.delete_asset(None, "owner/fonts", "token")  # nothing to delete: no call
+    assert len(fake_github["deleted"]) == 1
+
+
+@pytest.mark.parametrize("answer", [403, 404, 500])
+def test_delete_asset_that_github_refuses_is_logged(monkeypatch, caplog, answer):
+    monkeypatch.setattr(github_release.requests, "delete", lambda url, headers, timeout: _Resp(answer, {}))
+    with caplog.at_level("WARNING"):
+        github_release.delete_asset(99, "owner/fonts", "secret-token")
+    assert f"GitHub answered {answer}" in caplog.text
+    assert "secret-token" not in caplog.text
+
+
+def test_delete_asset_that_cannot_reach_github_is_logged_with_the_error(monkeypatch, caplog):
+    def broken(url, headers, timeout):
+        raise github_release.requests.ConnectionError("down")
+
+    monkeypatch.setattr(github_release.requests, "delete", broken)
+    with caplog.at_level("WARNING"):
+        github_release.delete_asset(99, "owner/fonts", "token")
+    assert "ConnectionError" in caplog.text
+
+
+@pytest.mark.parametrize("answer", [403, 404, 500])
+def test_a_rejected_upload_whose_asset_github_will_not_delete_is_logged(fake_github, monkeypatch, caplog, answer):
+    """The asset of a file that failed a check after GitHub took it: a refused delete leaves a trace."""
+    monkeypatch.setattr(github_release.requests, "delete", lambda url, headers, timeout: _Resp(answer, {}))
+    gz = gzip.compress(b"OTTO" + b"y" * 100000)
+    with caplog.at_level("WARNING"), pytest.raises(github_release.UploadError, match="不完整"):
+        _upload(gz[: len(gz) // 2])
+    assert f"GitHub answered {answer}" in caplog.text

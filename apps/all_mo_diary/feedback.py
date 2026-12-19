@@ -4,7 +4,7 @@
   個人資料;不另存帳號編號,不存 IP。
 - 每則意見回饋的編號在手機上產生,重送不會變成兩則、也不會重複扣額度。
 - 每人每天最多 3 則(以 Email、台北時間計,直接從資料庫算)。
-- 最長保留 90 天;資料表超過上限時不再收附件,並在後台顯示警告。
+- 最長保留 90 天;資料量(附件、快照、描述)超過上限時不再收附件,並在後台顯示警告。
 """
 
 from __future__ import annotations
@@ -25,13 +25,18 @@ def purge_old(cur) -> int:
     return cur.rowcount
 
 
-def table_bytes(cur) -> int:
-    cur.execute("SELECT pg_total_relation_size('feedback')")
+def data_bytes(cur) -> int:
+    """附件、快照與描述的大小總和。
+
+    不用 pg_total_relation_size:刪掉資料後表格檔案不會變小(要 VACUUM FULL),超過一次上限就會一直
+    不收附件。pg_column_size 回傳的是存下來(壓縮後)的大小,不用把每列的快照解開。"""
+    cur.execute("SELECT coalesce(sum(attachment_bytes::bigint + pg_column_size(snapshot)"
+                " + pg_column_size(description)), 0) FROM feedback")
     return int(cur.fetchone()[0])
 
 
 def over_limit(cur) -> bool:
-    return table_bytes(cur) >= config.get().feedback_table_limit_mb * 1024 * 1024
+    return data_bytes(cur) >= config.get().feedback_table_limit_mb * 1024 * 1024
 
 
 def existing_owner(cur, feedback_id: str) -> str | None:

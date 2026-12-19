@@ -67,6 +67,15 @@ def test_old_pass_is_renewed(diary):
     assert "session_token" not in _check(diary).get_json()
 
 
+def test_check_tells_the_server_time(diary):
+    """Every daily check answers with the server's clock, the same as the other apps on this service."""
+    from datetime import datetime, timedelta
+
+    body = _check(diary).get_json()
+    sent = datetime.fromisoformat(body["server_time"])
+    assert sent.tzinfo is not None and abs(datetime.now(sent.tzinfo) - sent) < timedelta(minutes=1)
+
+
 # ── Fonts (admin) → check ─────────────────────────────────────
 
 def _font_file_info(name="font-1-abcd.otf.gz"):
@@ -226,8 +235,18 @@ def test_feedback_without_a_pass_is_refused_before_its_body_is_read(diary, monke
     assert diary.post(FEEDBACK, data=b"not json", headers={"Authorization": "Bearer no"}).status_code == 401
 
 
+def _gz64(raw: bytes) -> str:
+    return base64.b64encode(gzip.compress(raw)).decode()
+
+
+# What the app sends (feedback_service.dart _logBundle; the same shape since the first version with
+# feedback).
+APP_LOG_BUNDLE = (b'{"logs": [{"t": "2026-11-11T12:00:00", "lv": "info", "c": "auth.signed_in"}],'
+                  b' "logcat": "", "exit_reasons": [], "native_crash": null}')
+
+
 def test_feedback_attachment_rules(diary):
-    log = base64.b64encode(gzip.compress(b'{"lines": []}')).decode()
+    log = _gz64(b'{"logs": []}')
     assert diary.post(FEEDBACK, json=_feedback(attachment=log), headers=pass_for()).status_code == 400  # suggestion
     resp = diary.post(FEEDBACK, json=_feedback(kind="problem", attachment=log), headers=pass_for())
     assert resp.status_code == 201
@@ -236,14 +255,14 @@ def test_feedback_attachment_rules(diary):
 
 
 def test_admin_feedback_management(diary):
-    log = base64.b64encode(gzip.compress(b'{"lines": ["auth.signed_in"]}')).decode()
+    log = _gz64(APP_LOG_BUNDLE)
     fid = _feedback(kind="problem", attachment=log)["id"]
     diary.post(FEEDBACK, json=_feedback(fid, kind="problem", attachment=log), headers=pass_for())
     admin = admin_headers(diary)
     listing = diary.get(f"{ADMIN}/feedback", headers=admin).get_json()
     assert listing["total"] == 1 and listing["items"][0]["email"] == "me@example.com"
     item = diary.get(f"{ADMIN}/feedback/{fid}", headers=admin).get_json()
-    assert item["logs"] == {"lines": ["auth.signed_in"]}
+    assert item["logs"]["logs"] == [{"t": "2026-11-11T12:00:00", "lv": "info", "c": "auth.signed_in"}]
     assert diary.patch(f"{ADMIN}/feedback/{fid}", json={"status": "done"}, headers=admin).status_code == 200
     assert diary.patch(f"{ADMIN}/feedback/{fid}", json={"status": "??"}, headers=admin).status_code == 400
     assert diary.post(f"{ADMIN}/feedback/delete-by-email", json={"email": "me@example.com"},
@@ -298,3 +317,339 @@ def test_forged_pass_never_touches_the_database(path, monkeypatch, diary_env, db
     client = build(environ=diary_env).test_client()
     resp = client.post(path, json={}, headers={"Authorization": "Bearer amd1.eyJ2IjoxfQ.forged"})
     assert resp.status_code in (400, 401)
+
+
+# ── Fonts: delete and publish can't cross; a font deleted during its upload ──
+
+def _font_with_file(client, admin, name):
+    from apps.all_mo_diary import db, fonts
+
+    font_id = client.post(f"{ADMIN}/fonts", json={"name": name}, headers=admin).get_json()["id"]
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            fonts.set_file(cur, font_id, _font_file_info(f"font-{font_id}-abcd.otf.gz"))
+    return font_id
+
+
+def _in_thread(fn):
+    """Runs fn in a thread; returns a function that waits for it and gives back its result or exception."""
+    import threading
+
+    out = {}
+
+    def run():
+        try:
+            out["value"] = fn()
+        except Exception as exc:  # noqa: BLE001
+            out["error"] = exc
+
+    t = threading.Thread(target=run)
+    t.start()
+    time.sleep(0.5)  # long enough to reach the row lock the other transaction holds
+    assert t.is_alive(), "should be waiting for the other transaction's row lock"
+
+    def wait():
+        t.join(10)
+        return out
+
+    return wait
+
+
+def test_deleting_a_font_while_it_is_being_published_deletes_nothing(diary):
+    """Two admins: one publishes, the other deletes the same (until then unpublished) font."""
+    import psycopg
+
+    from apps.all_mo_diary import fonts
+    from tests.conftest import TEST_DATABASE_URL
+
+    admin = admin_headers(diary)
+    font_id = _font_with_file(diary, admin, "字體")
+    with psycopg.connect(TEST_DATABASE_URL) as publisher, publisher.cursor() as cur:
+        fonts.publish(cur, "admin@example.com")          # not committed yet
+
+        def delete():
+            with psycopg.connect(TEST_DATABASE_URL) as deleter, deleter.cursor() as dcur:
+                fonts.delete(dcur, font_id)
+
+        wait = _in_thread(delete)
+        publisher.commit()
+    out = wait()
+    assert isinstance(out.get("error"), fonts.FontError), "the font was published first: it can't be deleted"
+    drafts = diary.get(f"{ADMIN}/fonts", headers=admin).get_json()["fonts"]
+    assert [f["id"] for f in drafts] == [font_id]
+
+
+def test_publishing_while_a_font_is_being_deleted_leaves_it_out(diary):
+    import psycopg
+
+    from apps.all_mo_diary import fonts
+    from tests.conftest import TEST_DATABASE_URL
+
+    admin = admin_headers(diary)
+    kept = _font_with_file(diary, admin, "留下")
+    gone = _font_with_file(diary, admin, "刪掉")
+    with psycopg.connect(TEST_DATABASE_URL) as deleter, deleter.cursor() as cur:
+        fonts.delete(cur, gone)                          # not committed yet
+
+        def publish():
+            with psycopg.connect(TEST_DATABASE_URL) as publisher, publisher.cursor() as pcur:
+                return fonts.publish(pcur, "admin@example.com")
+
+        wait = _in_thread(publish)
+        deleter.commit()
+    out = wait()
+    assert "error" not in out and out["value"]["count"] == 1
+    release = diary.get(f"{ADMIN}/fonts", headers=admin).get_json()["release"]
+    assert [f["id"] for f in release["content"]["fonts"]] == [kept], "the release never lists a deleted font"
+
+
+def test_a_font_deleted_during_its_upload_leaves_no_file_behind(diary, monkeypatch):
+    from apps.all_mo_diary import db, github_release
+
+    admin = admin_headers(diary)
+    font_id = diary.post(f"{ADMIN}/fonts", json={"name": "字體"}, headers=admin).get_json()["id"]
+    deleted_assets = []
+
+    def upload(stream, length, fid, repo, token):
+        # Another admin deletes the font while the file is on its way to GitHub.
+        with db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM fonts WHERE id = %s", (fid,))
+        return {**_font_file_info(), "asset_id": 4242}
+
+    monkeypatch.setattr(github_release, "upload", upload)
+    monkeypatch.setattr(github_release, "delete_asset", lambda asset_id, repo, token: deleted_assets.append(asset_id))
+    resp = diary.post(f"{ADMIN}/fonts/{font_id}/file", data=b"x" * 10,
+                      headers={**admin, "Content-Type": "application/gzip"})
+    assert resp.status_code == 404 and resp.get_json()["code"] == "not_found"
+    assert deleted_assets == [4242]
+
+
+def test_the_upload_response_does_not_carry_the_asset_id(diary, monkeypatch):
+    from apps.all_mo_diary import github_release
+
+    admin = admin_headers(diary)
+    font_id = diary.post(f"{ADMIN}/fonts", json={"name": "字體"}, headers=admin).get_json()["id"]
+    monkeypatch.setattr(github_release, "upload",
+                        lambda stream, length, fid, repo, token: {**_font_file_info(), "asset_id": 1})
+    resp = diary.post(f"{ADMIN}/fonts/{font_id}/file", data=b"x" * 10,
+                      headers={**admin, "Content-Type": "application/gzip"})
+    assert resp.status_code == 200 and "asset_id" not in resp.get_json()
+
+
+def test_deleting_a_missing_or_published_font_says_why(diary):
+    admin = admin_headers(diary)
+    resp = diary.delete(f"{ADMIN}/fonts/999", headers=admin)
+    assert resp.status_code == 400 and "找不到" in resp.get_json()["error"]
+    font_id = _font_with_file(diary, admin, "字體")
+    diary.post(f"{ADMIN}/fonts/publish", headers=admin)
+    resp = diary.delete(f"{ADMIN}/fonts/{font_id}", headers=admin)
+    assert resp.status_code == 400 and "發布過" in resp.get_json()["error"]
+    unpublished = diary.post(f"{ADMIN}/fonts", json={"name": "草稿"}, headers=admin).get_json()["id"]
+    assert diary.delete(f"{ADMIN}/fonts/{unpublished}", headers=admin).status_code == 200
+
+
+# ── Feedback: shapes, depth, the order of the checks, capacity ──
+
+def _nested(depth: int):
+    value: list = []
+    for _ in range(depth - 1):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize("depth", [33, 10_000])
+def test_feedback_snapshot_nested_too_deep_is_400(diary, depth):
+    """10 000 levels fit in 64 KB and used to be stored; the admin console's JSON.stringify then
+    failed on it, and past json.dumps's own limit the submit itself was a 500."""
+    resp = diary.post(FEEDBACK, json=_feedback(snapshot={"diaries": 3, "x": _nested(depth - 1)}), headers=pass_for())
+    assert resp.status_code == 400 and resp.get_json()["code"] == "bad_request"
+
+
+def test_feedback_snapshot_nested_like_the_app_is_fine(diary):
+    snapshot = {"settings": {"diaries": 3}, "state": {"battery": 80}, "cloud": {"last": {"ok": True}},
+                "x": _nested(31)}
+    assert diary.post(FEEDBACK, json=_feedback(snapshot=snapshot), headers=pass_for()).status_code == 201
+
+
+def test_feedback_attachment_is_what_the_app_builds(diary):
+    resp = diary.post(FEEDBACK, json=_feedback(kind="problem", attachment=_gz64(APP_LOG_BUNDLE)),
+                      headers=pass_for())
+    assert resp.status_code == 201
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"logs": [null]}',
+    b'{"logs": "x"}',
+    b'{"logs": [1, {"c": "a"}]}',
+    b'{"lines": []}',
+    b'[]',
+    b'"logs"',
+    b'not json',
+    b'\xff\xfe',
+    b"[" * 200_000 + b"]" * 200_000,  # parses only with a RecursionError
+    # parses, but json.dumps (the admin console's response) gives up sooner than json.loads
+    b'{"logs": [{"a": ' + b"[" * 60_000 + b"]" * 60_000 + b"}]}",
+    b'{"logs": [], "exit_reasons": ' + b"[" * 40 + b"]" * 40 + b"}",
+    # The console's browser can't parse what jsonify writes for these; Dart never sends them.
+    b'{"logs": [{"a": NaN}]}',
+    b'{"logs": [{"a": -Infinity}]}',
+    # Past Python's 4300-digit limit json.loads raises a plain ValueError.
+    b'{"logs": [{"a": ' + b"1" * 5000 + b"}]}",
+])
+def test_feedback_attachment_that_the_console_could_not_show_is_400(diary, raw):
+    resp = diary.post(FEEDBACK, json=_feedback(kind="problem", attachment=_gz64(raw)), headers=pass_for("u-bad"))
+    assert resp.status_code == 400 and resp.get_json()["code"] == "bad_request"
+
+
+def _store_report(raw: bytes, email="me@example.com", filler: bytes | None = None) -> str:
+    from apps.all_mo_diary import db
+
+    fid = str(uuid.uuid4())
+    attachment = filler if filler is not None else gzip.compress(raw)
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO feedback (id, email, kind, description, device_time, install_id, app_version,"
+                " build_number, device_model, os_version, snapshot, attachment, attachment_bytes)"
+                " VALUES (%s, %s, 'problem', 'x', 'x', 'x', '0.1.0', '1', 'm', 'o', '{}', %s, %s)",
+                (fid, email, attachment, len(attachment)))
+    return fid
+
+
+@pytest.mark.parametrize("raw, shown", [
+    (b"[" * 200_000 + b"]" * 200_000, "text"),   # used to be a 500: json.loads raised RecursionError
+    (b'{"logs": [{"a": ' + b"[" * 60_000 + b"]" * 60_000 + b"}]}", "text"),  # 500 too: jsonify gave up
+    (b'[1, 2]', "text"),                          # valid JSON that isn't an object
+    (b'{"logs": [{"a": ' + b"1" * 5000 + b"}]}", "text"),  # a ValueError past the 4300-digit limit
+    (b'{"logs": [{"a": NaN}]}', "text"),          # jsonify would write NaN, which the browser can't parse
+    (b'{"logs": "x"}', "dict"),                   # an object is passed on as is; the console copes
+])
+def test_admin_can_open_a_report_stored_before_the_submit_check(diary, raw, shown):
+    """Reports already in the table were never checked: each must still open, so it can be deleted."""
+    fid = _store_report(raw)
+    admin = admin_headers(diary)
+    resp = diary.get(f"{ADMIN}/feedback/{fid}", headers=admin)
+    assert resp.status_code == 200
+    # Strict JSON, as the browser parses it: no NaN or Infinity.
+    json.loads(resp.get_data(as_text=True), parse_constant=lambda name: pytest.fail(f"{name} in the answer"))
+    logs = resp.get_json()["logs"]
+    if shown == "text":
+        assert set(logs) == {"text"} and logs["text"].startswith(raw[:5].decode())
+    else:
+        assert logs == {"logs": "x"}
+    assert diary.delete(f"{ADMIN}/feedback/{fid}", headers=admin).status_code == 200
+
+
+def test_feedback_limit_counts_the_data_so_deleting_frees_room(monkeypatch, diary_env, db_clean):
+    """The table file doesn't shrink after a DELETE (only VACUUM FULL does that), so the limit counts the
+    data itself: once the reports are deleted, attachments are taken again."""
+    import os
+
+    from apps.all_mo_diary import db, feedback
+    from router.root import build
+    from shared import google_auth
+    from tests.all_mo_diary.conftest import fake_verify
+
+    monkeypatch.setattr(google_auth, "verify", fake_verify)
+    client = build(environ={**diary_env, "ALL_MO_DIARY__FEEDBACK_TABLE_LIMIT_MB": "1"}).test_client()
+    client.get(f"{ADMIN}/me")  # loads the app, and with it the 1 MB limit
+    _store_report(b"", email="old@example.com", filler=os.urandom(1024 * 1024))  # incompressible 1 MiB
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            assert feedback.over_limit(cur)
+    log = _gz64(APP_LOG_BUNDLE)
+    full = client.post(FEEDBACK, json=_feedback(kind="problem", attachment=log), headers=pass_for("a"))
+    assert full.status_code == 201 and full.get_json()["attachment_dropped"] is True
+
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM feedback WHERE email = 'old@example.com'")
+    resp = client.post(FEEDBACK, json=_feedback(kind="problem", attachment=log), headers=pass_for("b"))
+    assert resp.status_code == 201 and resp.get_json()["attachment_dropped"] is False
+
+
+def test_feedback_snapshots_count_toward_the_limit(diary):
+    from apps.all_mo_diary import db, feedback
+
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            empty = feedback.data_bytes(cur)
+    big = {"diaries": 3, "pad": "".join(uuid.uuid4().hex for _ in range(500))}  # hardly compressible
+    assert diary.post(FEEDBACK, json=_feedback(snapshot=big), headers=pass_for()).status_code == 201
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            assert feedback.data_bytes(cur) - empty > 5000
+    admin = admin_headers(diary)
+    assert diary.get(f"{ADMIN}/overview", headers=admin).get_json()["feedback_table_mb"] >= 0
+
+
+def test_feedback_attachment_is_checked_after_the_attempt_is_counted(diary):
+    """Unpacking and walking a bundle is the costly part: one that fails the check still uses an attempt."""
+    from apps.all_mo_diary import routes
+
+    bad = _gz64(b'{"logs": [null]}')
+    for _ in range(routes.FEEDBACK_ATTEMPTS_PER_DAY):
+        resp = diary.post(FEEDBACK, json=_feedback(kind="problem", attachment=bad), headers=pass_for("u-many"))
+        assert resp.status_code == 400
+    resp = diary.post(FEEDBACK, json=_feedback(kind="problem", attachment=_gz64(APP_LOG_BUNDLE)),
+                      headers=pass_for("u-many"))
+    assert resp.status_code == 429
+
+
+def test_feedback_attachment_waits_its_turn_and_is_503_when_it_can_t(diary, monkeypatch):
+    """One bundle is unpacked at a time in the whole process, whichever app it came to (here: another
+    app holds the slot); 503 (not 400) keeps the report queued in the app."""
+    from shared import feedback_logs
+
+    monkeypatch.setattr(feedback_logs, "WAIT_SECONDS", 0.05)
+    assert feedback_logs._parsing.acquire(timeout=1)
+    try:
+        resp = diary.post(FEEDBACK, json=_feedback(kind="problem", attachment=_gz64(APP_LOG_BUNDLE)),
+                          headers=pass_for("u-busy"))
+    finally:
+        feedback_logs._parsing.release()
+    assert resp.status_code == 503 and resp.get_json()["code"] == "busy"
+    resp = diary.post(FEEDBACK, json=_feedback(kind="problem", attachment=_gz64(APP_LOG_BUNDLE)),
+                      headers=pass_for("u-busy"))
+    assert resp.status_code == 201
+
+
+# ── Admin session limit; the system page sees a stale app config ──
+
+def test_admin_session_ends_180_days_after_sign_in_even_when_in_use(diary):
+    from apps.all_mo_diary import auth, config, db
+
+    assert config.get().session_max_days == 180
+    admin = admin_headers(diary)
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE admin_sessions SET created_at = now() - interval '179 days', last_seen_at = now()")
+    auth.admin.forget_all()
+    assert diary.get(f"{ADMIN}/me", headers=admin).status_code == 200
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE admin_sessions SET created_at = now() - interval '181 days', last_seen_at = now()")
+    auth.admin.forget_all()
+    assert diary.get(f"{ADMIN}/me", headers=admin).status_code == 401
+
+
+def test_system_page_sees_a_stale_app_config_in_the_cache(diary, monkeypatch):
+    from apps.all_mo_diary import cache
+
+    admin = admin_headers(diary)
+    assert diary.put(f"{ADMIN}/app-config", json={"announcement": "一"}, headers=admin).status_code == 200
+    assert diary.get(f"{ADMIN}/overview", headers=admin).get_json()["cache_consistent"] is True
+    reload = cache.public.reload
+
+    def down():
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(cache.public, "reload", down)
+    assert diary.put(f"{ADMIN}/app-config", json={"announcement": "二"}, headers=admin).status_code == 200
+    overview = diary.get(f"{ADMIN}/overview", headers=admin).get_json()
+    assert overview["cache_consistent"] is False, "the font versions agree, but the app config doesn't"
+    assert overview["cache"]["app_config_updated_at"] != overview["app_config_updated_at"]
+    monkeypatch.setattr(cache.public, "reload", reload)
+    assert diary.post(f"{ADMIN}/cache/reload", headers=admin).status_code == 200
+    assert diary.get(f"{ADMIN}/overview", headers=admin).get_json()["cache_consistent"] is True
