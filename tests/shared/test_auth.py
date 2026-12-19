@@ -160,3 +160,11 @@ def test_fetching_googles_keys_has_a_short_timeout(monkeypatch):
     with pytest.raises(google_exceptions.TransportError):
         google_auth._google_request("https://www.googleapis.com/oauth2/v1/certs")
     assert seen["timeout"] == google_auth.FETCH_TIMEOUT_SECONDS
+
+
+def test_verify_with_issue_time_adds_only_the_issue_time():
+    token, _ = ALL_MO_DIARY.issue("k", "sub-1", "a@b.c", now=1_000_000.9)
+    assert ALL_MO_DIARY.verify_with_issue_time("k", token, now=1_000_010) == {
+        "sub": "sub-1", "email": "a@b.c", "iat": 1_000_000, "renew": False}
+    assert ALL_MO_DIARY.verify("k", token, now=1_000_010) == {"sub": "sub-1", "email": "a@b.c", "renew": False}
+    assert ALL_MO_DIARY.verify_with_issue_time("other", token, now=1_000_010) is None

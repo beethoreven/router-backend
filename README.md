@@ -55,6 +55,7 @@ API 每個 App 不同，留在各自的 App；跟 API 沒有直接關係的安�
 |---|---|
 | `google_auth` | 驗 Google ID Token：形狀與 `kid` 先擋、Google 公鑰快取、抓公鑰 10 秒逾時；「無效」回 None、「Google 連不上」丟 `VerificationUnavailable`（回 503，不登出） |
 | `app_pass` | App 自己的無狀態登入通行證（HMAC、180 天、30 天後換新） |
+| `pass_revocations` | 「登出所有裝置」：某個帳號在某個時間以前拿到的通行證都失效；每個帳號只存一個時間（帳號編號存的是加了金鑰的雜湊），讀進記憶體，驗通行證不查資料庫 |
 | `admin_auth` | 管理後台：session（只存 token 的 SHA-256、滑動到期，可另設從登入算起的絕對效期）、管理員名單、`require_admin` 門 |
 | `audit_log` | 管理後台的操作紀錄：每個寫入與被拒絕的請求，以及 App 指定要記的讀取（例如打開一則意見回饋），不記內容與 IP |
 | `database` | 每次開一條連線、每個 App 與整個行程兩層上限、逾時、advisory lock 下建表一次 |
@@ -63,7 +64,8 @@ API 每個 App 不同，留在各自的 App；跟 API 沒有直接關係的安�
 | `rejections` | 被拒絕的請求只計數，每分鐘一行彙總 |
 | `snapshot_cache` | 公用資料的記憶體副本，熱路徑不碰資料庫 |
 | `flask_app` | `new_app`：統一的 JSON 錯誤、大小上限；`allow_cors`：只收精確的來源 |
-| `timeutil`、`textutil` | 現在時間、台北的「今天」、版本戳記；字素計數 |
+| `feedback_logs` | 意見回饋附的記錄檔：形狀與巢狀深度檢查、整個行程同時只解析一份、後台讀到壞的舊資料改顯示純文字 |
+| `timeutil`、`textutil` | 現在時間、台北的「今天」、版本戳記；字素計數、JSON 巢狀深度 |
 
 只有一個 App 用到的東西留在那個 App，就算跟安全有關也一樣（例如 LINE webhook 簽章）；等第二個 App 也要用，才搬進 `shared/`。`shared/` 的改動會同時影響每個 App。
 
@@ -247,6 +249,7 @@ APIs differ per app and stay in each app; security mechanisms and infrastructure
 |---|---|
 | `google_auth` | Verifies Google ID tokens: shape and `kid` checked first, Google's keys cached, 10 s timeout on fetching them; "invalid" returns None, "Google unreachable" raises `VerificationUnavailable` (answered 503, no sign-out) |
 | `app_pass` | Each app's own stateless sign-in pass (HMAC, 180 days, renewed after 30) |
+| `pass_revocations` | "Sign out of all devices": the passes an account got before a given time stop working; one time stored per account (the account id as a keyed hash), read into memory, so checking a pass needs no database lookup |
 | `admin_auth` | Admin dashboards: sessions (only the token's SHA-256 is stored, sliding expiry, optionally an absolute limit counted from sign-in), the admin list, the `require_admin` gate |
 | `audit_log` | The admin dashboards' audit log: every write and every refused request, plus the reads an app marks (such as opening one feedback report), without contents or IPs |
 | `database` | One connection per use, two caps (per app and per process), timeouts, tables created once under an advisory lock |
@@ -255,7 +258,8 @@ APIs differ per app and stay in each app; security mechanisms and infrastructure
 | `rejections` | Refused requests are only counted, summarised in one line per minute |
 | `snapshot_cache` | In-memory copy of public data so hot paths skip the database |
 | `flask_app` | `new_app`: uniform JSON errors and size limit; `allow_cors`: exact origins only |
-| `timeutil`, `textutil` | Current time, Taipei's "today", version stamps; grapheme counting |
+| `feedback_logs` | The log bundle attached to feedback: shape and nesting checks, one parsed at a time in the whole process, broken old reports shown as text in the admin console |
+| `timeutil`, `textutil` | Current time, Taipei's "today", version stamps; grapheme counting, JSON nesting depth |
 
 Code only one app needs stays in that app, even when it is security-related (for example LINE webhook signatures); it moves into `shared/` once a second app needs it. A change in `shared/` affects every app at once.
 

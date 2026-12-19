@@ -8,6 +8,7 @@ new_app gives every app:
 - JSON that keeps Chinese readable (ensure_ascii off);
 - the same JSON error shape, {"error": message for people, "code": code}, for:
     PayloadError → its status · VerificationUnavailable → 503 auth_unavailable ·
+    RevocationsUnavailable → 503 auth_unavailable ·
     DatabaseNotConfigured / DatabaseBusy / psycopg.OperationalError → 503 ·
     HTTP errors (404, 405, 413…) → their status · anything else → 500 server_error.
 - ★ The 500 handler logs the exception type and stack only, never the request body (it may hold what
@@ -29,6 +30,7 @@ from werkzeug.exceptions import HTTPException
 
 from shared.database import DatabaseBusy, DatabaseNotConfigured
 from shared.google_auth import VerificationUnavailable
+from shared.pass_revocations import RevocationsUnavailable
 from shared.payload import PayloadError
 
 log = logging.getLogger(__name__)
@@ -54,6 +56,11 @@ def new_app(import_name: str, *, max_content_length: int) -> Flask:
     def _auth_unavailable(_exc):
         # Not "your sign-in is invalid": the client should keep the user signed in and retry later.
         return _error(503, "auth_unavailable", "暫時無法向 Google 確認登入，請稍後再試")
+
+    @app.errorhandler(RevocationsUnavailable)
+    def _revocations_unavailable(_exc):
+        # Same as above: the pass may well be good; the client keeps the user signed in and retries.
+        return _error(503, "auth_unavailable", "暫時無法確認登入，請稍後再試")
 
     @app.errorhandler(DatabaseNotConfigured)
     def _db_not_configured(_exc):

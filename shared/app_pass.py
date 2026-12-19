@@ -10,7 +10,9 @@ sign-in (that fails on real phones and shows an account picker).
   request would let them keep a scale-to-zero database awake.
 - Valid `days` days. A pass older than `renew_days` comes back with renew=True, and the app hands out a
   fresh one (for example in a daily check), so active users never reach expiry.
-- No per-user revocation (nothing is stored). Rotating the app's SESSION_SECRET invalidates every pass.
+- Nothing about a pass is stored. Signing one account out everywhere is shared.pass_revocations: one
+  stored time per account that asked for it, kept in memory, so checking a pass still needs no database
+  lookup. Rotating the app's SESSION_SECRET invalidates every pass of every account.
 - The signing key is derived from the app's secret with a purpose string, so a pass can't be replayed
   as any other token signed with the same secret (the admin session uses another purpose).
 
@@ -84,6 +86,11 @@ class AppPass:
 
     def verify(self, secret: str, token: object, now: float | None = None) -> dict | None:
         """{"sub", "email", "renew"} for a genuine, unexpired pass; otherwise None. No database, no network."""
+        claims = self.verify_with_issue_time(secret, token, now)
+        return None if claims is None else {k: claims[k] for k in ("sub", "email", "renew")}
+
+    def verify_with_issue_time(self, secret: str, token: object, now: float | None = None) -> dict | None:
+        """verify() plus "iat", when the pass was issued (Unix seconds), for shared.pass_revocations."""
         if not secret or not self.looks_like(token) or len(token) > _MAX_LEN:
             return None
         rest = token[len(self.prefix):]
@@ -102,5 +109,5 @@ class AppPass:
                 or not isinstance(claims.get("email"), str) or not isinstance(claims.get("exp"), int)
                 or not isinstance(claims.get("iat"), int) or claims["exp"] <= now):
             return None
-        return {"sub": claims["sub"], "email": claims["email"],
+        return {"sub": claims["sub"], "email": claims["email"], "iat": claims["iat"],
                 "renew": now - claims["iat"] > self.renew_days * _DAY}
