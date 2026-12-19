@@ -367,3 +367,15 @@ def test_a_trailing_line_break_is_not_part_of_an_id_or_version(client, db, key):
 def test_a_version_is_ascii_digits_only(client, db, version):
     body = {"app_version": version, "platform": "android", "datasets": {"food_list": {"version": None, "formats": [1]}}}
     assert client.post("/api/v1/check", json=body, headers=pass_headers()).status_code == 400
+
+
+
+def test_a_log_bundle_with_a_lone_surrogate_is_kept_and_opens_as_text(client, admin_token):
+    """Dart 會把半個 emoji 寫成 "\\ude00"。擋下來(400)App 會刪掉回報;存下來,後台以前打開會 500
+    (jsonify 轉不成 UTF-8)。"""
+    from tests.shared.test_feedback_logs import BUNDLE_WITH_LONE_SURROGATE
+
+    report = _feedback(kind="problem", attachment=_gz64(BUNDLE_WITH_LONE_SURROGATE))
+    assert client.post("/api/v1/feedback", json=report, headers=pass_headers()).status_code == 201
+    resp = client.get(f"/api/admin/feedback/{report['id']}", headers=admin_headers(admin_token))
+    assert resp.status_code == 200 and "\\ude00" in resp.get_json()["logs"]["text"]

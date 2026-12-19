@@ -99,3 +99,33 @@ def test_revoking_is_capped_per_account_per_day(diary):
     resp = diary.post(f"{P}/session/revoke-all", headers=_sign_in(diary))
     assert resp.status_code == 429 and resp.get_json()["code"] == "daily_limit"
     assert diary.post(f"{P}/session/revoke-all", headers=_sign_in(diary, "u2")).status_code == 200
+
+
+def test_a_google_token_from_before_the_revoke_can_not_sign_back_in(diary, monkeypatch):
+    """A Google ID token still in another phone's memory (issued before the revoke) gets no pass; signing
+    in again for real (Google issues a new token) works."""
+    from shared import google_auth
+
+    def fake_verify(token, client_id):
+        # "gtok:<sub>:<iat>"
+        if not isinstance(token, str) or not token.startswith("gtok:"):
+            return None
+        _, sub, iat = token.split(":")
+        return {"sub": sub, "email": "me@example.com", "iat": int(iat)}
+
+    monkeypatch.setattr(google_auth, "verify", fake_verify)
+
+    def sign_in(sub, iat):
+        return diary.post(f"{P}/session", headers={"Authorization": f"Bearer gtok:{sub}:{iat}"})
+
+    now = int(time.time())
+    kept_elsewhere = f"{now - 600}"                     # another phone signed in ten minutes ago
+    first = sign_in("u9", kept_elsewhere)
+    assert first.status_code == 200
+    asking = {"Authorization": f"Bearer {first.get_json()['token']}"}
+    assert diary.post(f"{P}/session/revoke-all", headers=asking).status_code == 200
+
+    again = sign_in("u9", kept_elsewhere)
+    assert again.status_code == 401 and again.get_json()["code"] == "invalid_token"
+    assert sign_in("u9", now + 2).status_code == 200, "a new Google token after the revoke works"
+    assert sign_in("u10", kept_elsewhere).status_code == 200, "another account is not affected"

@@ -98,7 +98,13 @@ def session():
     if claims is None:
         rejections.note("無效憑證")
         return _error(401, "invalid_token", "登入憑證無效或已過期")
-    token, exp = passes.issue(claims["sub"], claims["email"])
+    # 這個 Google 憑證是在帳號按「登出所有裝置」之前發的(例如另一支手機記憶體裡還沒過期的那張):
+    # 不換通行證,不然那支手機馬上又登入了。真的重新登入會向 Google 拿一張新的。
+    issued = passes.issue(claims["sub"], claims["email"], google_iat=claims.get("iat"))
+    if issued is None:
+        rejections.note("登出所有裝置之前的 Google 憑證")
+        return _error(401, "invalid_token", "這個帳號已登出所有裝置，請重新登入")
+    token, exp = issued
     return jsonify({"token": token, "expires_at": exp})
 
 

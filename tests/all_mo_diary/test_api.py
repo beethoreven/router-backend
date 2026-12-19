@@ -673,3 +673,15 @@ def test_a_failed_cache_reload_is_reported_not_taken_for_a_failed_save(diary, mo
     monkeypatch.setattr(cache.public, "reload", reload)
     assert diary.post(f"{ADMIN}/cache/reload", headers=admin).status_code == 200
     assert _check(diary).get_json()["announcement"] == "二"
+
+
+
+def test_a_log_bundle_with_a_lone_surrogate_is_kept_and_opens_as_text(diary):
+    """Dart writes half an emoji as "\\ude00". Refused, the app would delete the report (400); stored,
+    the console used to get a 500 opening it (jsonify can't encode it)."""
+    from tests.shared.test_feedback_logs import BUNDLE_WITH_LONE_SURROGATE
+
+    report = _feedback(kind="problem", attachment=_gz64(BUNDLE_WITH_LONE_SURROGATE))
+    assert diary.post(FEEDBACK, json=report, headers=pass_for()).status_code == 201
+    resp = diary.get(f"{ADMIN}/feedback/{report['id']}", headers=admin_headers(diary))
+    assert resp.status_code == 200 and "\\ude00" in resp.get_json()["logs"]["text"]
