@@ -52,7 +52,7 @@ def db_clean(empty_database):
     routes.feedback_attempts.clear()
     routes.feedback_lookups.clear()
     routes.feedback_accepted.clear()
-    routes.convert_quota.clear()
+    routes.converter.clear()
     routes.revoke_attempts.clear()
     auth.passes.reset_for_tests()
     latest_release.reset()

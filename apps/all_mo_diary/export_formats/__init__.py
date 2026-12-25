@@ -21,7 +21,7 @@ from datetime import date
 from pathlib import Path
 from typing import Callable
 
-from shared.textutil import graphemes
+from shared.textutil import graphemes, longer_than
 
 _DIR = Path(__file__).resolve().parent
 
@@ -61,6 +61,12 @@ _DAY = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 # The years the app offers (Limits.yearMin / yearMax).
 _YEAR_MIN, _YEAR_MAX = 2020, 2080
 _MAX_ERRORS = 50
+# A name the format doesn't know can be as long as the file.
+_MAX_NAME = 40
+
+
+class _EnoughErrors(Exception):
+    """The list is full: the rest of the file isn't looked at."""
 
 
 class _Checker:
@@ -69,8 +75,9 @@ class _Checker:
         self.seen: dict[str, set] = {}
 
     def fail(self, path: str, message: str) -> None:
-        if len(self.errors) < _MAX_ERRORS:
-            self.errors.append(f"{path or '（最上層）'}：{message}")
+        self.errors.append(f"{path or '（最上層）'}：{message}")
+        if len(self.errors) >= _MAX_ERRORS:
+            raise _EnoughErrors
 
     def check(self, spec: dict, value, path: str, key: str) -> None:
         if value is None:
@@ -92,7 +99,7 @@ class _Checker:
         fields = spec["fields"]
         for name in value:
             if name not in fields:
-                self.fail(f"{path}.{name}".lstrip("."), "不認得的欄位")
+                self.fail(f"{path}.{name[:_MAX_NAME]}".lstrip("."), "不認得的欄位")
         for name, sub in fields.items():
             sub_path = f"{path}.{name}".lstrip(".")
             if name not in value:
@@ -129,11 +136,10 @@ class _Checker:
         if not isinstance(value, str):
             self.fail(path, "必須是字串")
             return
-        n = graphemes(value)
-        if n < spec.get("min_chars", 0):
-            self.fail(path, f"至少 {spec['min_chars']} 個字")
-        if n > spec["max_chars"]:
+        if longer_than(value, spec["max_chars"]):
             self.fail(path, f"最多 {spec['max_chars']} 個字")
+        elif spec.get("min_chars") and graphemes(value) < spec["min_chars"]:
+            self.fail(path, f"至少 {spec['min_chars']} 個字")
 
     def _enum(self, spec, value, path):
         if value not in spec["values"]:
@@ -163,7 +169,7 @@ class _Checker:
             return
         try:
             ops = json.loads(value)
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: nested too deep to read
             self.fail(path, "內文不是正確的格式")
             return
         if not isinstance(ops, list) or not all(isinstance(op, dict) and "insert" in op for op in ops):
@@ -181,7 +187,10 @@ def validate(data: dict, version: int | None = None) -> list[str]:
     if version not in DEFINITIONS:
         return [f"沒有第 {version} 版的格式定義"]
     checker = _Checker()
-    checker.check(DEFINITIONS[version]["root"], data, "", "")
+    try:
+        checker.check(DEFINITIONS[version]["root"], data, "", "")
+    except _EnoughErrors:
+        pass
     return checker.errors
 
 

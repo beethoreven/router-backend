@@ -65,7 +65,7 @@ def _reset_memory():
     auth.admin.forget_all()
     routes.check_quota.clear()
     latest_release.reset()
-    routes.convert_quota.clear()
+    routes.converter.clear()
     routes.feedback_attempts.clear()
     routes.feedback_lookups.clear()
     routes.feedback_accepted.clear()

@@ -22,7 +22,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Callable
 
-from shared.textutil import graphemes
+from shared.textutil import graphemes, longer_than
 
 _DIR = Path(__file__).resolve().parent
 
@@ -62,6 +62,12 @@ _UTC_MILLIS = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
 _TZ = re.compile(r"^([+-])(\d{2}):(\d{2})$")
 _PHOTO = re.compile(r"^photos/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.jpg$")
 _MAX_ERRORS = 50
+# 不認得的欄位名稱可以跟整個檔案一樣長,訊息裡只放開頭。
+_MAX_NAME = 40
+
+
+class _EnoughErrors(Exception):
+    """錯誤已經收滿,檔案剩下的部分不用再看。"""
 
 
 class _Checker:
@@ -70,8 +76,9 @@ class _Checker:
         self.seen: dict[str, set] = {}
 
     def fail(self, path: str, message: str) -> None:
-        if len(self.errors) < _MAX_ERRORS:
-            self.errors.append(f"{path or '（最上層）'}：{message}")
+        self.errors.append(f"{path or '（最上層）'}：{message}")
+        if len(self.errors) >= _MAX_ERRORS:
+            raise _EnoughErrors
 
     def check(self, spec: dict, value, path: str, key: str) -> None:
         if value is None:
@@ -94,7 +101,7 @@ class _Checker:
         fields = spec["fields"]
         for name in value:
             if name not in fields:
-                self.fail(f"{path}.{name}".lstrip("."), "不認得的欄位")
+                self.fail(f"{path}.{name[:_MAX_NAME]}".lstrip("."), "不認得的欄位")
         for name, sub in fields.items():
             sub_path = f"{path}.{name}".lstrip(".")
             if name not in value:
@@ -131,11 +138,10 @@ class _Checker:
         if not isinstance(value, str):
             self.fail(path, "必須是字串")
             return
-        n = graphemes(value)
-        if n < spec.get("min_chars", 0):
-            self.fail(path, f"至少 {spec['min_chars']} 個字")
-        if n > spec["max_chars"]:
+        if longer_than(value, spec["max_chars"]):
             self.fail(path, f"最多 {spec['max_chars']} 個字")
+        elif spec.get("min_chars") and graphemes(value) < spec["min_chars"]:
+            self.fail(path, f"至少 {spec['min_chars']} 個字")
 
     def _enum(self, spec, value, path):
         if value not in spec["values"]:
@@ -200,7 +206,10 @@ def validate(data: dict, version: int | None = None) -> list[str]:
     if version not in DEFINITIONS:
         return [f"沒有第 {version} 版的格式定義"]
     checker = _Checker()
-    checker.check(DEFINITIONS[version]["root"], data, "", "")
+    try:
+        checker.check(DEFINITIONS[version]["root"], data, "", "")
+    except _EnoughErrors:
+        pass
     return checker.errors
 
 

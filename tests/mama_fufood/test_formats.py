@@ -131,3 +131,9 @@ def test_v0_to_v1_adds_an_empty_digestive_field():
     _record(new).update(digestive="fever")
     assert any("只能是" in e for e in export_formats.validate(new, 1))
 
+
+def test_checking_stops_when_the_list_of_errors_is_full():
+    """錯誤收滿就不再往下看;不認得的欄位名稱只放開頭。"""
+    data = load_sample(CUR) | {f"{i}" + "x" * 1000: 1 for i in range(1000)}
+    errors = export_formats.validate(data)
+    assert len(errors) == 50 and all(len(e) < 60 for e in errors)

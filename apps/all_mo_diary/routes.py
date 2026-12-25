@@ -9,22 +9,18 @@ from __future__ import annotations
 
 import base64
 import binascii
-import gzip
 import json
 import logging
 import re
-import threading
-import traceback
-from pathlib import Path
 
 from flask import Blueprint, jsonify, request
 from psycopg.types.json import Jsonb
 
-from shared import feedback_logs, google_auth, payload, timeutil
+from shared import feedback_logs, google_auth, old_export, payload, timeutil
 from shared.quota import DailyCounter, DailyIds
 from shared.textutil import longer_than, too_deep
 
-from . import cache, config, db, export_formats, latest_release
+from . import cache, config, db, latest_release
 from . import feedback as feedback_db
 from . import textutil
 from .auth import passes, rejections
@@ -52,10 +48,6 @@ FEEDBACK_LOOKUPS_PER_DAY = 100
 # Signing out of all devices writes the database; a real account signs in again for each one, and this
 # caps how often in a day (in memory, before the write).
 REVOKE_ATTEMPTS_PER_DAY = 3
-# Converting an old export: only data.json (no images or videos), gzipped by the app. A diary a day
-# for ten years with long bodies is about 20 MB; most are well under 1 MB.
-CONVERT_MAX_COMPRESSED = 8 * 1024 * 1024
-CONVERT_MAX_DECOMPRESSED = 32 * 1024 * 1024
 
 check_quota = DailyCounter(lambda: config.get().daily_check_limit)
 feedback_attempts = DailyCounter(lambda: FEEDBACK_ATTEMPTS_PER_DAY)
@@ -63,9 +55,7 @@ feedback_lookups = DailyCounter(lambda: FEEDBACK_LOOKUPS_PER_DAY)  # one key for
 feedback_accepted = DailyIds()  # account → the reports taken from it today
 revoke_attempts = DailyCounter(lambda: REVOKE_ATTEMPTS_PER_DAY)
 log = logging.getLogger(__name__)
-convert_quota = DailyCounter(lambda: config.get().convert_daily_limit)
-# A conversion holds the whole diary in memory; Render's free plan has 512 MB, so one at a time.
-_convert_slot = threading.BoundedSemaphore(1)
+converter = old_export.Converter("apps.all_mo_diary.export_formats", lambda: config.get().convert_daily_limit)
 
 PLATFORMS = ("android", "ios")
 # fullmatch, not "^…$": that also accepts a trailing line break.
@@ -329,76 +319,15 @@ def submit_feedback():
 # ── Old-format conversion ─────────────────────────────────────
 
 
-def _gzip_json(data: dict, status: int = 200):
-    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    response = jsonify()  # a Response to fill with the (possibly compressed) body
-    if "gzip" in request.headers.get("Accept-Encoding", "").lower():
-        response.set_data(gzip.compress(raw, compresslevel=6))
-        response.headers["Content-Encoding"] = "gzip"
-    else:
-        response.set_data(raw)
-    response.status_code = status
-    response.headers["Content-Type"] = "application/json; charset=utf-8"
-    return response
-
-
 @bp.post("/api/v1/convert")
 def convert():
     """Converts an old export's data.json to the latest format, one version at a time (importing an old file).
 
     ★ Stateless: nothing is kept or logged, before or after. The one exception to "diaries never reach
-      our server", stated in the terms and the privacy policy. No log line here holds content; a
-      failure answers with a code only.
-    ★ The pass is checked before the body is read.
+      our server", stated in the terms and the privacy policy.
+    ★ The pass is checked first; shared.old_export counts the file before it reads it.
     """
     claims, err = authenticate()
     if err:
         return err
-    # ★ Read the body (up to 8 MiB) before taking the slot: reading waits on the phone's upload, and the
-    #   only slot must not wait on the network. The slot covers decompressing, checking and converting.
-    try:
-        raw = payload.read_raw(request, CONVERT_MAX_COMPRESSED)
-    except payload.PayloadError as exc:
-        return _error(exc.status, exc.code, str(exc))
-    gzipped = payload.is_gzipped(request)
-    if not _convert_slot.acquire(timeout=30):
-        return _error(503, "busy", "轉換服務忙碌中，請稍後再試")
-    try:
-        try:
-            data = payload.decode_json(raw, gzipped, CONVERT_MAX_DECOMPRESSED)
-        except payload.PayloadError as exc:
-            return _error(exc.status, exc.code, str(exc))
-        version = data.get("format_version") if isinstance(data, dict) else None
-        if isinstance(version, bool) or not isinstance(version, int):
-            return _error(400, "bad_request", "內容格式不對")
-        if version == export_formats.CURRENT:
-            return _error(409, "already_current", "這個檔案已經是最新格式，不需要轉換")
-        if version not in export_formats.DEFINITIONS or version > export_formats.CURRENT:
-            return _error(400, "unsupported_format", "不支援這個格式版本")
-        # A lone surrogate can't be written back as UTF-8: refuse before a conversion is counted.
-        if textutil.contains(data, textutil.UNENCODABLE):
-            return _invalid_file(["檔案裡有無法處理的字元"])
-        errors = export_formats.validate(data, version)
-        if errors:
-            return _invalid_file(errors[:20])
-        if not convert_quota.try_take(claims["sub"]):
-            return _error(429, "daily_limit", "今天的轉換次數已經用完，明天會自動恢復")
-        try:
-            converted, missing = export_formats.convert(data)
-            if not missing and export_formats.validate(converted):
-                raise ValueError("the converted data fails the latest format")
-        except Exception as exc:  # noqa: BLE001 - a converter bug: give the conversion back
-            # Only the type and where it happened: the message could quote the diary.
-            where = traceback.extract_tb(exc.__traceback__)[-1]
-            log.error("format conversion failed from v%s: %s at %s:%s",
-                      version, type(exc).__name__, Path(where.filename).name, where.lineno)
-            convert_quota.give_back(claims["sub"])
-            return _error(500, "convert_failed", "轉換失敗，請把這個問題回報給我們")
-        return _gzip_json({"format_version": export_formats.CURRENT, "data": converted, "missing": missing})
-    finally:
-        _convert_slot.release()
-
-
-def _invalid_file(errors: list[str]):
-    return jsonify({"error": "檔案內容不符合格式", "code": "invalid_file", "errors": errors}), 422
-
+    return converter.answer(request, claims["sub"])

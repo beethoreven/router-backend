@@ -1,4 +1,4 @@
-"""舊格式轉換(無狀態,不需要資料庫)。"""
+"""舊格式轉換(無狀態,不需要資料庫)。次數與各種上限每個 App 都一樣,測試在 tests/shared/test_old_export.py。"""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import json
 
 from apps.mama_fufood import export_formats
 from apps.mama_fufood import routes as public
+from shared import old_export, old_export_worker
 from tests.mama_fufood.conftest import gz, load_sample, pass_headers
 
 CUR = export_formats.CURRENT
@@ -18,6 +19,12 @@ def _post(client, data, headers=None):
     return client.post("/api/v1/convert", data=gz(data), headers={
         **(headers if headers is not None else pass_headers()),
         "Content-Type": "application/json", "Content-Encoding": "gzip", "Accept-Encoding": "gzip"})
+
+
+def _convert_here(monkeypatch):
+    """測試改過的格式只存在這個行程裡,所以在這裡轉換,不另開行程。"""
+    monkeypatch.setattr(old_export, "run_in_child",
+                        lambda _formats, raw, gzipped: old_export_worker.work(export_formats, raw, gzipped))
 
 
 def _fake_v2(monkeypatch, missing=None):
@@ -35,17 +42,18 @@ def _fake_v2(monkeypatch, missing=None):
     monkeypatch.setitem(export_formats.DEFINITIONS, NEXT, v2)
     monkeypatch.setitem(export_formats.CONVERTERS, CUR, one_to_two)
     monkeypatch.setattr(export_formats, "CURRENT", NEXT)
+    _convert_here(monkeypatch)
 
 
 def test_needs_login(client):
     assert _post(client, load_sample(CUR), headers={}).status_code == 401
-    assert public.convert_quota.size() == 0
+    assert public.converter.files.size() == 0
 
 
 def test_current_format_needs_no_conversion(client):
     resp = _post(client, load_sample(CUR))
     assert resp.status_code == 409
-    assert public.convert_quota.used("user-1") == 0
+    assert public.converter.files.used("user-1") == 1, "每一份都算一次"
 
 
 def test_converts_old_format_stepwise(client, monkeypatch):
@@ -65,17 +73,17 @@ def test_missing_required_fields_are_reported(client, monkeypatch):
     assert body["missing"] == [{"path": "settings.consent", "field": "consent"}]
 
 
-def test_invalid_old_file_is_rejected_before_counting(client, monkeypatch):
+def test_an_invalid_old_file_is_rejected_and_counts(client, monkeypatch):
     _fake_v2(monkeypatch)
     sample = load_sample(CUR)
     sample["babies"][0]["records"][0]["eaten_amount"] = 5000
     resp = _post(client, sample)
     assert resp.status_code == 422
-    assert public.convert_quota.used("user-1") == 0
+    assert public.converter.files.used("user-1") == 1
 
 
-def test_lone_surrogates_are_rejected_before_counting(client):
-    """落單的代理字元(JSON 的 "\\ud800" 寫法)轉不成 UTF-8,回應寫不出去:先擋下,不扣次數,也不是 500。"""
+def test_lone_surrogates_are_rejected(client):
+    """落單的代理字元(JSON 的 "\\ud800" 寫法)轉不成 UTF-8,回應寫不出去:要擋下,不能是 500。"""
     old = load_sample(0)
     old["babies"][0]["name"] = "小\ud800寶"
     old["babies"][0]["records"][0]["note"] = "備\udfff註"
@@ -84,7 +92,6 @@ def test_lone_surrogates_are_rejected_before_counting(client):
         **pass_headers(), "Content-Type": "application/json", "Content-Encoding": "gzip", "Accept-Encoding": "gzip"})
     assert resp.status_code == 422, resp.get_json()
     assert resp.get_json()["code"] == "invalid_file"
-    assert public.convert_quota.used("user-1") == 0
 
 
 def test_real_old_file_still_converts(client):
@@ -100,7 +107,7 @@ def test_five_per_day(client, monkeypatch):
     assert _post(client, load_sample(CUR)).status_code == 429
 
 
-def test_converter_bug_gives_the_quota_back(client, monkeypatch, caplog):
+def test_a_converter_bug_leaves_a_trace_without_the_records(client, monkeypatch, caplog):
     _fake_v2(monkeypatch)
 
     def broken(_data):
@@ -109,7 +116,6 @@ def test_converter_bug_gives_the_quota_back(client, monkeypatch, caplog):
     monkeypatch.setitem(export_formats.CONVERTERS, CUR, broken)
     resp = _post(client, load_sample(CUR))
     assert resp.status_code == 500
-    assert public.convert_quota.used("user-1") == 0
     assert "RuntimeError" in caplog.text and "test_convert.py" in caplog.text, "失敗要留下型別與位置"
     assert "南瓜" not in caplog.text, "但不能留下紀錄的內容"
 
