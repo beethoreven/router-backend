@@ -1,4 +1,4 @@
-"""寶寶走走的端點（都在 /way-for-fun 底下）。這個網站不登入，每支 API 都是公開的。
+"""寶寶走走的端點（都在 /way-for-fun 底下）。沒有帳號；除了 /ready 和 /api/meta，都要帶家人通行碼。
 
     GET  /ready                  缺哪些設定（只有名稱）、地點快取載入了沒。不碰資料庫。
     GET  /api/meta               類別、年齡段、年齡規則版本、交通方式、資料來源與授權、最後匯入時間。
@@ -7,11 +7,13 @@
     POST /api/geo/autocomplete   輸入地址時的建議（只搜台灣）
     POST /api/geo/resolve        選好的地址 → 座標
 
-錯誤一律回 {"error": 給人看的訊息, "code": 代碼}：bad_request、not_configured、quota_exceeded、
-rate_limited、google_unavailable、data_unavailable、busy（同時在排的行程或在等 Google 的請求太多）、
-monthly_limit（這個月的 Google 免費額度用完了，google_budget.py）。
+錯誤一律回 {"error": 給人看的訊息, "code": 代碼}：bad_request、family_only（沒帶或帶錯通行碼）、not_configured、
+quota_exceeded、rate_limited、google_unavailable、data_unavailable、busy（同時在排的行程或在等 Google 的
+請求太多）、monthly_limit（這個月的 Google 免費額度用完了，google_budget.py）。
 
-防濫用（沒有登入；細節見 shared/ip_limit.py）：每支會花 Google 額度的端點依序檢查
+為什麼要通行碼：Google 的免費額度和資料庫的時數一個月只有一份，CPU 是整個服務共用，所以只給家人用。
+
+防濫用（細節見 shared/ip_limit.py）：通行碼對了之後，每支會花 Google 額度的端點依序檢查
   1. 每個 IP 的每分鐘上限（不管輸入對不對都算）。一直超過的封鎖 10 分鐘。
   2. 輸入檢查。不對的回 400，不扣下面任何一種次數。
   3. 這個 IP 今天的份額還有沒有（只看不扣）。用完的不能再占全站的每分鐘名額。
@@ -29,6 +31,7 @@ monthly_limit（這個月的 Google 免費額度用完了，google_budget.py）�
 
 from __future__ import annotations
 
+import hmac
 import threading
 
 from flask import Flask, g, jsonify, request
@@ -44,6 +47,9 @@ from .google_maps import places as gplaces
 from .google_maps.client import Deadline, GoogleError
 
 SITE = "global"   # 全站共用的計數用這個鍵
+
+# 不用帶通行碼的端點。沒列在這裡的都要帶，以後新增的也是。
+OPEN_ENDPOINTS = frozenset({"ready", "meta"})
 
 recommend_quota = DailyCounter(lambda: config.get().recommend_daily_limit)
 plan_quota = DailyCounter(lambda: config.get().plan_daily_limit)
@@ -92,6 +98,20 @@ def _rate_limited(retry_after: int):
     resp = jsonify({"error": "請求太頻繁了，請稍後再試", "code": "rate_limited"})
     resp.headers["Retry-After"] = str(retry_after)
     return resp, 429
+
+
+def require_family_key():
+    """before_request：沒帶或帶錯通行碼就擋下，不扣任何次數、不呼叫 Google、不碰資料庫。
+
+    瀏覽器的 CORS 預檢（OPTIONS）不會帶通行碼；找不到的網址照樣回 404。"""
+    if request.method == "OPTIONS" or request.endpoint is None or request.endpoint in OPEN_ENDPOINTS:
+        return None
+    scheme, _, key = (request.headers.get("Authorization") or "").partition(" ")
+    key = key.strip()
+    # ★ key 是空的一定擋下：就算通行碼沒設好，也不會變成每個人都能用。
+    if scheme.lower() == "bearer" and key and hmac.compare_digest(key.encode(), config.get().family_key.encode()):
+        return None
+    return _error("這個網站只給家人使用", "family_only", 401)
 
 
 def _ip_key() -> str:

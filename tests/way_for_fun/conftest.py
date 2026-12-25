@@ -5,7 +5,8 @@
 - 要資料庫的測試用 `db_env` / `db_client` / `db_config`（底下是 tests/conftest.py 的 empty_database：
   TEST_DATABASE_URL 沒設就跳過）。**不要拿正式的資料庫來跑**：每次都會把整個 public schema 清空。
 - 從不呼叫真的 Google 或 Claude：外部呼叫在各個測試裡換成假的。
-- `client` 是整個服務（router）的測試用戶端，路徑自動加上 /way-for-fun，測試裡照舊寫 /api/...。
+- `client` 是整個服務（router）的測試用戶端，路徑自動加上 /way-for-fun，測試裡照舊寫 /api/...；
+  也自動帶上家人通行碼（要測沒帶的，傳 headers={"Authorization": ...} 蓋掉）。
 """
 
 from __future__ import annotations
@@ -15,17 +16,19 @@ import pytest
 PREFIX = "/way-for-fun"
 UNREACHABLE_DB = "postgresql://nobody@127.0.0.1:1/none?connect_timeout=1"
 ORIGIN = "http://localhost:5173"
+FAMILY_KEY = "test-family-key-0123456789abcdefghij"
 
 ENV = {
     "WAY_FOR_FUN__DATABASE_URL": UNREACHABLE_DB,
     "WAY_FOR_FUN__GOOGLE_MAPS_API_KEY": "test-maps-key",
     "WAY_FOR_FUN__ALLOWED_ORIGINS": ORIGIN,
+    "WAY_FOR_FUN__FAMILY_KEY": FAMILY_KEY,
     "WAY_FOR_FUN__START_CACHE_LOADER": "0",
 }
 
 
 class PrefixedClient:
-    """路徑自動加上 /way-for-fun 的測試用戶端（其他行為照 Flask 的 test client）。"""
+    """路徑自動加上 /way-for-fun、自動帶通行碼的測試用戶端（其他行為照 Flask 的 test client）。"""
 
     def __init__(self, client):
         self.raw = client
@@ -35,8 +38,9 @@ class PrefixedClient:
         if name not in ("get", "post", "put", "patch", "delete", "options", "open"):
             return method
 
-        def call(path, *args, **kwargs):
-            return method(PREFIX + path, *args, **kwargs)
+        def call(path, *args, headers=None, **kwargs):
+            headers = {"Authorization": f"Bearer {FAMILY_KEY}", **(headers or {})}
+            return method(PREFIX + path, *args, headers=headers, **kwargs)
 
         return call
 

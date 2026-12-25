@@ -24,7 +24,7 @@ def test_ready_names_the_missing_settings_and_never_their_values(make_service):
     resp = make_service(env).test_client().get(f"{PREFIX}/ready")
     body = resp.get_json()
     assert resp.status_code == 503
-    assert body["missing"] == ["WAY_FOR_FUN__DATABASE_URL", "WAY_FOR_FUN__ALLOWED_ORIGINS"]
+    assert body["missing"] == ["WAY_FOR_FUN__DATABASE_URL", "WAY_FOR_FUN__ALLOWED_ORIGINS", "WAY_FOR_FUN__FAMILY_KEY"]
     assert "secret-value-123" not in resp.get_data(as_text=True)
 
 
@@ -84,6 +84,7 @@ def test_secrets_stay_out_of_repr():
     cfg = WayForFunConfig.from_settings(settings["way-for-fun"])
     text = repr(cfg)
     assert "test-maps-key" not in text and "sk-local-only" not in text and "nobody@" not in text
+    assert ENV["WAY_FOR_FUN__FAMILY_KEY"] not in text
     assert cfg.anthropic_api_key == "sk-local-only"
 
 

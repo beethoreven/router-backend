@@ -1,7 +1,8 @@
 """寶寶走走（way-for-fun）的後端，掛在 /way-for-fun 底下。
 
 依寶寶的年齡和出發地推薦交通來回 4 小時內的地點，並只用使用者勾選的交通方式排一天的行程。
-網站不登入；使用者輸入的東西（年齡、家的位置、存下來的行程）都只在瀏覽器，後端不保存。
+沒有帳號，會花共用額度的 API 要帶家人通行碼（routes.require_family_key）；使用者輸入的東西（年齡、
+家的位置、存下來的行程）都只在瀏覽器，後端不保存。
 資料庫只放政府開放資料整理出來的地點（db.py），使用者操作時只讀記憶體快取（cache.py）。
 
 設定：WAY_FOR_FUN__* 環境變數（config.py）。端點：routes.py。
@@ -44,6 +45,9 @@ def create_app(settings: AppSettings):
     def _require_settings():
         if missing and request.endpoint != "ready" and request.method != "OPTIONS":
             return jsonify({"error": "後端設定不完整，請聯絡管理員", "code": "not_configured"}), 503
+
+    # ★ 排在地點快取前面：被擋下的請求不會讓快取去連資料庫。
+    app.before_request(routes.require_family_key)
 
     # 限流（每個 IP 的每分鐘上限、每天的份額、封鎖，和全站共用的每分鐘上限）在 routes.py，用 shared/ip_limit.py：
     # 全站的每分鐘上限要等輸入檢查通過才算，Flask-Limiter 的裝飾器做不到（它在 handler 之前就計數）。
