@@ -21,6 +21,7 @@ from flask import Blueprint, current_app, jsonify, request, url_for
 from router.settings import AppSettings
 from shared import ip_limit
 from shared.flask_app import new_app
+from shared.quota import DailyCounter
 
 from . import config
 from .db import connection as db_connection
@@ -29,6 +30,7 @@ from .line_utils import handler as line_handler
 from .line_utils import ids as line_ids
 from .line_utils import images as line_images
 from .line_utils import signature as line_signature
+from .rejections import rejections
 from .stock_utils import clock, sources
 
 log = logging.getLogger(__name__)
@@ -104,8 +106,6 @@ def _warm_up() -> None:
 _WARM_EVERY = 540
 _warm_lock = threading.Lock()
 _warm_next = 0.0
-# 上一輪預抓開始的時間（monotonic），/warm 回報用。
-_warm_started: float | None = None
 
 
 def _start_warm_up():
@@ -125,11 +125,10 @@ def _start_warm_up():
       反應，只有不對外連線的 /health 正常。本機完全測不出來。改成這裡之後
       當場就好了（實測 webhook 0.6 秒）。為什麼會卡沒有查到底。
     """
-    global _warm_next, _warm_started
+    global _warm_next
     if time.monotonic() < _warm_next or not _warm_lock.acquire(blocking=False):
         return
     _warm_next = time.monotonic() + _WARM_EVERY
-    _warm_started = time.monotonic()
 
     def run():
         try:
@@ -137,7 +136,12 @@ def _start_warm_up():
         finally:
             _warm_lock.release()
 
-    threading.Thread(target=run, name="mama-stocker-warm-up", daemon=True).start()
+    try:
+        threading.Thread(target=run, name="mama-stocker-warm-up", daemon=True).start()
+    except RuntimeError as exc:
+        # 開不了執行緒（系統資源不夠）。鎖要放開，不然到重啟為止都不會再預抓；這個請求照常處理。
+        _warm_lock.release()
+        log.warning("開不了預抓的執行緒，跳過這一輪：%s", exc)
 
 
 # ── 路由 ────────────────────────────────────────────────────────
@@ -148,9 +152,11 @@ def warm():
 
     不叫 /health：/health 在這個服務裡是整台的保活，由 router 回答；各 app 再開一個同名的，容易讓人以為每個 app 都要自己保活。
     不碰資料庫、不對外連線，不需要登入；誰都打得到，所以不回任何設定狀態。
+
+    ★ 也不回上一輪預抓是什麼時候：任何請求都會觸發預抓，LINE 的訊息也算，所以在沒有排程的時段，那個時間
+      就是上次有人用 bot 的時間。要看預抓有沒有在跑，看 cron-job.org 的執行紀錄與 log 的 [warm]。
     """
-    since = None if _warm_started is None else round(time.monotonic() - _warm_started)
-    return jsonify({"ok": True, "warm_seconds_ago": since})
+    return jsonify({"ok": True})
 
 
 @bp.post("/line/webhook")
@@ -185,6 +191,7 @@ def line_webhook():
     #   雜湊就對不上——症狀是「設定明明都對卻一直 401」。
     # ★ secret 是空的（試跑鑰匙沒設或不合規則）時 verify 一律回 False。
     if not line_signature.verify(raw, request.headers.get("X-Line-Signature"), secret):
+        rejections.note("試跑簽章驗證失敗" if dry_run else "簽章驗證失敗")
         return jsonify({"error": "簽章驗證失敗", "code": "bad_signature"}), 401
     if not dry_run:
         # LINE 的訊息都從少數幾個 IP 送來：驗過簽章的不算進每個 IP 每天的次數，不然會漏訊息。
@@ -194,28 +201,10 @@ def line_webhook():
     # 標頭寫法不同就把事件安靜地丟掉。
     body = request.get_json(force=True, silent=True) or {}
 
-    # 試跑：不回覆給 LINE，把「本來會回什麼」直接放在回應裡（dry_run.py 是呼叫它的小工具）。
-    #
-    # 這條路是 2026-10-05 加的：線上回了錯的價格、又回「查不到」，而回覆只會
-    # 出現在使用者的手機上，從外面完全看不到它回了什麼、卡在哪一個資料來源。
-    # ★ 簽章已經在上面驗過——拿得出試跑鑰匙（MAMA_STOCKER__DRY_RUN_KEY）的人才走得到這裡，
-    #   所以這不是一個公開的查詢入口。
-    # ★ 試跑鑰匙是另外一把，不是 channel secret：試跑工具在開發機上跑，channel secret 放在
-    #   開發機上的話，開發機被拿走就等於能假造 LINE 的事件（塞假的群組成員、讓 bot 回覆）。
-    #   試跑鑰匙被拿走，最多是拿到本來就公開的股價；它不回覆、不記人，也問不到群組名單
-    #   （handler.handle_command 的 dry_run）。
-    if dry_run:
-        out = []
-        for event in body.get("events") or []:
-            started = time.perf_counter()
-            try:
-                replies = _handle_line_event(event, dry_run=True)
-            except Exception as exc:  # noqa: BLE001
-                replies = [f"{type(exc).__name__}: {exc}"]
-            out.append({"replies": replies, "seconds": round(time.perf_counter() - started, 1)})
-        return jsonify({"ok": True, "dry_run": out, "sources": sources.stats()})
-
     events = body.get("events") or []
+    if dry_run:
+        return _dry_run(events)
+
     for event in events:
         try:
             _handle_line_event(event)
@@ -235,6 +224,55 @@ def line_webhook():
             log.warning("更新群組名單失敗：%s", type(exc).__name__)
     return jsonify({"ok": True})
 
+
+# ── 試跑 ────────────────────────────────────────────────────────
+
+# 每一則試跑都真的去問證交所。不設上限的話，一個請求（最大 1 MB）塞得下幾千則：會佔住一條處理請求的執行緒
+# 很久（整台服務的 app 共用十幾條），也會讓證交所封鎖這台主機的 IP。
+DRY_RUN_MAX_EVENTS = 10
+DRY_RUNS_PER_DAY = 200
+_dry_runs = DailyCounter(lambda: DRY_RUNS_PER_DAY)
+_dry_run_lock = threading.Lock()
+# 試跑拿到的走勢圖網址多久後失效（正常回覆的是 images.MAX_AGE）。網址是用 channel secret 簽的，換掉試跑鑰匙
+# 收不回已經拿到的網址，所以要短。
+DRY_RUN_IMAGE_SECONDS = 600
+
+
+def _dry_run(events: list):
+    """試跑：不回覆給 LINE，把「本來會回什麼」直接放在回應裡（dry_run.py 是呼叫它的小工具）。
+
+    回覆只會出現在使用者的手機上：線上回了錯的價格、或回「查不到」時，從外面看不到它回了什麼、卡在哪一個
+    資料來源，所以有這條路。
+    ★ 簽章已經驗過——拿得出試跑鑰匙（MAMA_STOCKER__DRY_RUN_KEY）的人才走得到這裡，
+      所以這不是一個公開的查詢入口。
+    ★ 試跑鑰匙是另外一把，不是 channel secret：試跑工具在開發機上跑，channel secret 放在
+      開發機上的話，開發機被拿走就等於能假造 LINE 的事件（塞假的群組成員、讓 bot 回覆）。
+      試跑鑰匙被拿走，能做的是在上面的上限之內查本來就公開的股價、拿到很快就失效的走勢圖網址；
+      它不回覆、不記人，也問不到群組名單（handler.handle_command 的 dry_run）。
+    """
+    if len(events) > DRY_RUN_MAX_EVENTS:
+        return jsonify({"error": f"一次最多試跑 {DRY_RUN_MAX_EVENTS} 則", "code": "dry_run_too_many"}), 413
+    # 同一時間只跑一個：幾個一起跑，就佔住好幾條執行緒。
+    if not _dry_run_lock.acquire(blocking=False):
+        return jsonify({"error": "另一個試跑還沒跑完", "code": "dry_run_busy"}), 429
+    try:
+        if not _dry_runs.try_take("all"):
+            return jsonify({"error": f"今天的試跑次數用完了（一天 {DRY_RUNS_PER_DAY} 次）",
+                            "code": "dry_run_daily_limit"}), 429
+        out = []
+        for event in events:
+            started = time.perf_counter()
+            try:
+                replies = _handle_line_event(event, dry_run=True)
+            except Exception as exc:  # noqa: BLE001
+                replies = [f"{type(exc).__name__}: {exc}"]
+            out.append({"replies": replies, "seconds": round(time.perf_counter() - started, 1)})
+        return jsonify({"ok": True, "dry_run": out, "sources": sources.stats()})
+    finally:
+        _dry_run_lock.release()
+
+
+# ── 處理事件 ────────────────────────────────────────────────────
 
 def _handle_line_event(event: dict, *, dry_run: bool = False) -> list:
     """處理一則事件。回傳送出去（試跑時是本來會送出去）的訊息。"""
@@ -265,11 +303,11 @@ def _handle_line_event(event: dict, *, dry_run: bool = False) -> list:
 
     private = (event.get("source") or {}).get("type") == "user"
     reply(_line_messages(line_handler.handle_command(
-        text, sender=sender, private=private, dry_run=dry_run)))
+        text, sender=sender, private=private, dry_run=dry_run), dry_run=dry_run))
     return sent
 
 
-def _line_messages(reply):
+def _line_messages(reply, *, dry_run: bool = False):
     """handler 回的東西 → line_client.reply 收的東西。
 
     多半是幾行字，原樣交出去。走勢回的是 ImageReply：這裡組出這個後端自己的
@@ -287,7 +325,8 @@ def _line_messages(reply):
         return reply
     url = url_for(
         "mama_stocker.line_image",
-        token=line_images.sign(reply.spec, line_client.channel_secret()),
+        token=line_images.sign(reply.spec, line_client.channel_secret(),
+                               valid_for=DRY_RUN_IMAGE_SECONDS if dry_run else line_images.MAX_AGE),
         _external=True,
         _scheme="https",
     )

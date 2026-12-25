@@ -72,13 +72,18 @@ def _mac(secret: str, body: str) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
 
-def sign(spec: str, secret: str, *, issued: int | None = None) -> str:
+def sign(spec: str, secret: str, *, issued: int | None = None, valid_for: int | None = None) -> str:
     """spec → 放進網址的那一段：'t2330.1790922600.<22 碼簽名>'。
 
     ★ 帶發出時間是為了讓每次查詢的網址都不一樣：LINE 會照網址快取圖片，
       網址固定的話，明天再問同一支股票會看到今天的圖。
+    ★ valid_for 是幾秒後失效，不給就是 MAX_AGE。要更早失效時，做法是把發出時間往前寫：驗證那邊只有一種規則。
     """
-    body = f"{spec}.{int(time.time()) if issued is None else issued}"
+    if issued is None:
+        issued = int(time.time())
+    if valid_for is not None:
+        issued -= MAX_AGE - valid_for
+    body = f"{spec}.{issued}"
     return f"{body}.{_mac(secret, body)}"
 
 
