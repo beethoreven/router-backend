@@ -8,6 +8,9 @@
 
 from __future__ import annotations
 
+from shared import own_links
+
+from . import config
 from .textutil import parse_version
 
 FIELDS = ("min_app_version", "force_reason", "update_url", "dataset_notice")
@@ -39,8 +42,10 @@ def update(cur, data: dict, by: str) -> None:
             if not isinstance(value, str) or len(value) > _MAX_TEXT[key]:
                 raise ConfigError(f"{key} 要是 {_MAX_TEXT[key]} 字以內的文字")
             fields[key] = value.strip()
-    if "update_url" in fields and fields["update_url"] and not fields["update_url"].startswith("https://"):
-        raise ConfigError("更新連結要以 https:// 開頭")
+    cfg = config.get()
+    if fields.get("update_url") and not own_links.is_own_page(
+            fields["update_url"], app_repo=cfg.app_repo, origins=cfg.allowed_origins):
+        raise ConfigError("更新連結只能是 App 自己的網站，或它的 GitHub Release 頁面")
     if not fields:
         return
     assignments = ", ".join(f"{k} = %s" for k in fields)

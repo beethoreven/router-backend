@@ -4,7 +4,9 @@
   個人資料;不另存帳號編號,不存 IP。
 - 每則意見回饋的編號在手機上產生,重送不會變成兩則、也不會重複扣額度。
 - 每人每天最多 3 則(以 Email、台北時間計,直接從資料庫算)。
-- 最長保留 90 天;資料量(附件、快照、描述)超過上限時不再收附件,並在後台顯示警告。
+- 最長保留 90 天;資料量(附件、快照、描述)超過上限時不再收附件,並在後台顯示警告;再多 TEXT_ROOM_MB
+  就整則不收。
+- 後台的清單不帶 Email,打開單則才看得到(那會留下操作紀錄)。
 """
 
 from __future__ import annotations
@@ -15,8 +17,10 @@ from . import config
 
 STATUSES = ("new", "in_progress", "done", "wont_fix")
 KINDS = ("suggestion", "problem")
-_LIST_COLUMNS = ("id", "received_at", "email", "kind", "description", "app_version", "device_model",
+_LIST_COLUMNS = ("id", "received_at", "kind", "description", "app_version", "device_model",
                  "os_version", "status", "attachment_bytes")
+# 附件的上限(feedback_table_limit_mb)之外,留給文字的空間。
+TEXT_ROOM_MB = 150
 
 
 def purge_old(cur) -> int:
@@ -37,6 +41,12 @@ def data_bytes(cur) -> int:
 
 def over_limit(cur) -> bool:
     return data_bytes(cur) >= config.get().feedback_table_limit_mb * 1024 * 1024
+
+
+def full(cur) -> bool:
+    """連文字也不能再收了。資料庫的容量滿了就什麼都寫不進去,後台登入與登出所有裝置也要寫入,
+    所以意見回饋不能把它用完。"""
+    return data_bytes(cur) >= (config.get().feedback_table_limit_mb + TEXT_ROOM_MB) * 1024 * 1024
 
 
 def existing_owner(cur, feedback_id: str) -> str | None:

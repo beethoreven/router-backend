@@ -50,6 +50,8 @@ def db_clean(empty_database):
     auth.admin.forget_all()
     routes.check_quota.clear()
     routes.feedback_attempts.clear()
+    routes.feedback_lookups.clear()
+    routes.feedback_accepted.clear()
     routes.convert_quota.clear()
     routes.revoke_attempts.clear()
     auth.passes.reset_for_tests()

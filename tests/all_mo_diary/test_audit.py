@@ -126,7 +126,7 @@ def test_opening_a_feedback_report_is_recorded_without_the_address(diary):
     assert diary.post("/all-mo-diary/api/v1/feedback", json=report,
                       headers=pass_for("u1", "user@example.com")).status_code == 201
     admin = admin_headers(diary)
-    assert diary.get(f"{ADMIN}/feedback", headers=admin).status_code == 200    # the list: not recorded
+    assert diary.get(f"{ADMIN}/feedback", headers=admin).status_code == 200
     assert diary.get(f"{ADMIN}/feedback/{fid}", headers=admin).status_code == 200
     missing = str(uuid.uuid4())
     assert diary.get(f"{ADMIN}/feedback/{missing}", headers=admin).status_code == 404
@@ -137,7 +137,8 @@ def test_opening_a_feedback_report_is_recorded_without_the_address(diary):
         ("admin@example.com", "diary_admin.get_feedback", f"feedback_id={missing}", "failed"),
         ("admin@example.com", "diary_admin.get_feedback", f"feedback_id={fid}", "ok"),
     ]
-    assert rows[2]["action"] == "diary_admin.login"
+    assert (rows[2]["action"], rows[2]["target"]) == ("diary_admin.list_feedback", "page=1")
+    assert rows[3]["action"] == "diary_admin.login"
     assert "user@example.com" not in str(rows) and "很好用" not in str(rows)
     # Without a session nothing is read and nothing is recorded.
     assert diary.get(f"{ADMIN}/feedback/{fid}").status_code == 401

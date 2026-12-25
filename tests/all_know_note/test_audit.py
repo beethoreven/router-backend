@@ -105,7 +105,7 @@ def test_opening_a_feedback_report_is_recorded_without_the_address(client):
     assert client.post("/all-know-note/api/v1/feedback", json=report,
                        headers=pass_for("u1", "user@example.com")).status_code == 201
     admin = admin_headers(client)
-    assert client.get(f"{ADMIN}/feedback", headers=admin).status_code == 200    # the list: not recorded
+    assert client.get(f"{ADMIN}/feedback", headers=admin).status_code == 200
     assert client.get(f"{ADMIN}/feedback/{fid}", headers=admin).status_code == 200
     missing = str(uuid.uuid4())
     assert client.get(f"{ADMIN}/feedback/{missing}", headers=admin).status_code == 404
@@ -116,7 +116,8 @@ def test_opening_a_feedback_report_is_recorded_without_the_address(client):
         ("admin@example.com", "note_admin.get_feedback", f"feedback_id={missing}", "failed"),
         ("admin@example.com", "note_admin.get_feedback", f"feedback_id={fid}", "ok"),
     ]
-    assert rows[2]["action"] == "note_admin.login"
+    assert (rows[2]["action"], rows[2]["target"]) == ("note_admin.list_feedback", "page=1")
+    assert rows[3]["action"] == "note_admin.login"
     assert "user@example.com" not in str(rows) and "很好用" not in str(rows)
     # Without a session nothing is read and nothing is recorded.
     assert client.get(f"{ADMIN}/feedback/{fid}").status_code == 401
