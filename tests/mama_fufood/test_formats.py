@@ -137,3 +137,11 @@ def test_checking_stops_when_the_list_of_errors_is_full():
     data = load_sample(CUR) | {f"{i}" + "x" * 1000: 1 for i in range(1000)}
     errors = export_formats.validate(data)
     assert len(errors) == 50 and all(len(e) < 60 for e in errors)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_an_amount_that_is_not_a_number_is_an_error(value):
+    """JSON 讀得進 NaN 與 Infinity:要算格式不對,不能讓檢查自己出錯。"""
+    data = load_sample(CUR)
+    _record(data)["eaten_amount"] = value
+    assert any("必須是數字" in e for e in export_formats.validate(data))

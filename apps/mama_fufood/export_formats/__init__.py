@@ -185,6 +185,9 @@ class _Checker:
         except InvalidOperation:
             self.fail(path, "必須是數字")
             return
+        if not d.is_finite():  # JSON 的 NaN、Infinity:比大小會丟錯誤
+            self.fail(path, "必須是數字")
+            return
         if not Decimal(0) <= d <= Decimal("999.99"):
             self.fail(path, "要在 0~999.99 之間")
         elif d != d.quantize(Decimal("0.01")):
