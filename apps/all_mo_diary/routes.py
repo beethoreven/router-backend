@@ -9,22 +9,18 @@ from __future__ import annotations
 
 import base64
 import binascii
-import gzip
 import json
 import logging
 import re
-import threading
-import traceback
-from pathlib import Path
 
 from flask import Blueprint, jsonify, request
 from psycopg.types.json import Jsonb
 
-from shared import feedback_logs, google_auth, payload, timeutil
-from shared.quota import DailyCounter
-from shared.textutil import graphemes, too_deep
+from shared import feedback_logs, google_auth, old_export, payload, timeutil
+from shared.quota import DailyCounter, DailyIds
+from shared.textutil import longer_than, too_deep
 
-from . import cache, config, db, export_formats, latest_release
+from . import cache, config, db, latest_release
 from . import feedback as feedback_db
 from . import textutil
 from .auth import passes, rejections
@@ -40,24 +36,26 @@ ATTACHMENT_MAX_COMPRESSED = 1024 * 1024
 ATTACHMENT_MAX_DECOMPRESSED = 4 * 1024 * 1024
 SNAPSHOT_MAX_BYTES = 64 * 1024
 DESCRIPTION_MAX_CHARS = 1000
-# Any real Google account can call feedback, and each call queries the database; attempts are capped
-# in memory first so retries can't keep waking the database (3 new + 5 resends a day fits easily).
+# Commas and opening brackets in one report (shared.payload max_items). The snapshot and the texts can hold
+# no more than about 67 000 within their own limits, so this refuses nothing they would let through.
+FEEDBACK_MAX_ITEMS = 70_000
+# Any real Google account can call feedback, and checking a report costs the server work: attempts are capped
+# in memory before the body is even read (3 new + 5 resends a day fits easily).
 FEEDBACK_ATTEMPTS_PER_DAY = 20
+# How often all accounts together may reach the database for feedback in a day. Each time can keep it awake
+# for 5 minutes, and a free database has 100 compute hours a month: this many can't use them up.
+FEEDBACK_LOOKUPS_PER_DAY = 100
 # Signing out of all devices writes the database; a real account signs in again for each one, and this
 # caps how often in a day (in memory, before the write).
-REVOKE_ATTEMPTS_PER_DAY = 10
-# Converting an old export: only data.json (no images or videos), gzipped by the app. A diary a day
-# for ten years with long bodies is about 20 MB; most are well under 1 MB.
-CONVERT_MAX_COMPRESSED = 8 * 1024 * 1024
-CONVERT_MAX_DECOMPRESSED = 32 * 1024 * 1024
+REVOKE_ATTEMPTS_PER_DAY = 3
 
 check_quota = DailyCounter(lambda: config.get().daily_check_limit)
 feedback_attempts = DailyCounter(lambda: FEEDBACK_ATTEMPTS_PER_DAY)
+feedback_lookups = DailyCounter(lambda: FEEDBACK_LOOKUPS_PER_DAY)  # one key for everybody
+feedback_accepted = DailyIds()  # account → the reports taken from it today
 revoke_attempts = DailyCounter(lambda: REVOKE_ATTEMPTS_PER_DAY)
 log = logging.getLogger(__name__)
-convert_quota = DailyCounter(lambda: config.get().convert_daily_limit)
-# A conversion holds the whole diary in memory; Render's free plan has 512 MB, so one at a time.
-_convert_slot = threading.BoundedSemaphore(1)
+converter = old_export.Converter("apps.all_mo_diary.export_formats", lambda: config.get().convert_daily_limit)
 
 PLATFORMS = ("android", "ios")
 # fullmatch, not "^…$": that also accepts a trailing line break.
@@ -206,7 +204,7 @@ def _parse_feedback(body) -> dict:
     description = body.get("description")
     if not isinstance(description, str) or not description.strip():
         raise payload.PayloadError("請填寫描述")
-    if graphemes(description) > DESCRIPTION_MAX_CHARS:
+    if longer_than(description, DESCRIPTION_MAX_CHARS):
         raise payload.PayloadError(f"描述最多 {DESCRIPTION_MAX_CHARS} 字")
     install_id = body.get("install_id")
     if not isinstance(install_id, str) or not _UUID4.fullmatch(install_id):
@@ -253,14 +251,19 @@ def _parse_feedback(body) -> dict:
 def submit_feedback():
     """One feedback report. Re-sending the same id answers 200 duplicate without using quota.
 
-    ★ The pass is checked before the body (up to about 1.6 MB) is read: a request without a valid
-      pass gets nothing read or parsed.
+    ★ In this order: the pass, the day's attempt, then the body (up to about 1.6 MB). A request without a
+      valid pass gets nothing read or parsed. Reading, counting and unpacking a report is the costly part, so
+      one that fails any of the checks still uses an attempt: it must stay capped per account.
     """
     claims, err = authenticate()
     if err:
         return err
+    sub = claims["sub"]
+    if not feedback_attempts.try_take(sub):
+        rejections.note("feedback attempts")
+        return _error(429, "daily_limit", "今天的意見回饋已達上限，明天會自動恢復")
     try:
-        body = payload.read_json(request, FEEDBACK_MAX_BODY)
+        body = payload.read_json(request, FEEDBACK_MAX_BODY, max_items=FEEDBACK_MAX_ITEMS)
     except payload.PayloadError as exc:
         rejections.note("bad body")
         return _error(exc.status, exc.code, str(exc))
@@ -269,15 +272,20 @@ def submit_feedback():
     except payload.PayloadError as exc:
         return _error(exc.status, exc.code, str(exc))
 
-    # Counted before the attachment is decompressed and parsed, so a bundle that fails the check still
-    # uses one of the day's attempts: the parse is the costly part, and it must stay capped per account.
-    if not feedback_attempts.try_take(claims["sub"]):
-        rejections.note("feedback attempts")
+    # What was taken today is known without the database. After a restart nothing is, and the queries below
+    # give the same answers.
+    if feedback_accepted.has(sub, row["id"]):
+        return jsonify({"id": row["id"], "status": "duplicate"}), 200
+    if feedback_accepted.count(sub) >= config.get().feedback_daily_limit:
         return _error(429, "daily_limit", "今天的意見回饋已達上限，明天會自動恢復")
     try:
         feedback_logs.check_attachment(row["attachment"], ATTACHMENT_MAX_DECOMPRESSED)
     except payload.PayloadError as exc:
         return _error(exc.status, exc.code, str(exc))
+    # 503 and not 429: the app keeps the report and sends it again later.
+    if not feedback_lookups.try_take("all"):
+        rejections.note("feedback, all accounts together")
+        return _error(503, "busy", "暫時無法收意見回饋，請稍後再試")
     email = claims["email"]
     dropped = False
     with db.connection() as conn:
@@ -292,8 +300,10 @@ def submit_feedback():
             if feedback_db.count_today(cur, email) >= config.get().feedback_daily_limit:
                 return _error(429, "daily_limit", "今天的意見回饋已達上限，明天會自動恢復")
             feedback_db.purge_old(cur)
+            if feedback_db.full(cur):
+                return _error(503, "busy", "暫時無法收意見回饋，請稍後再試")
             if row["attachment"] is not None and feedback_db.over_limit(cur):
-                # Table full: keep the report, drop the log (the admin console shows a warning).
+                # Over the limit for logs: keep the report, drop the log (the admin console shows a warning).
                 row["attachment"] = None
                 row["snapshot"] = {**row["snapshot"], "attachment_dropped": True}
                 dropped = True
@@ -302,23 +312,11 @@ def submit_feedback():
             row["snapshot"] = Jsonb(row["snapshot"])
             if not feedback_db.insert(cur, row):
                 return jsonify({"id": row["id"], "status": "duplicate"}), 200
+    feedback_accepted.add(sub, row["id"])
     return jsonify({"id": row["id"], "status": "received", "attachment_dropped": dropped}), 201
 
 
 # ── Old-format conversion ─────────────────────────────────────
-
-
-def _gzip_json(data: dict, status: int = 200):
-    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    response = jsonify()  # a Response to fill with the (possibly compressed) body
-    if "gzip" in request.headers.get("Accept-Encoding", "").lower():
-        response.set_data(gzip.compress(raw, compresslevel=6))
-        response.headers["Content-Encoding"] = "gzip"
-    else:
-        response.set_data(raw)
-    response.status_code = status
-    response.headers["Content-Type"] = "application/json; charset=utf-8"
-    return response
 
 
 @bp.post("/api/v1/convert")
@@ -326,58 +324,10 @@ def convert():
     """Converts an old export's data.json to the latest format, one version at a time (importing an old file).
 
     ★ Stateless: nothing is kept or logged, before or after. The one exception to "diaries never reach
-      our server", stated in the terms and the privacy policy. No log line here holds content; a
-      failure answers with a code only.
-    ★ The pass is checked before the body is read.
+      our server", stated in the terms and the privacy policy.
+    ★ The pass is checked first; shared.old_export counts the file before it reads it.
     """
     claims, err = authenticate()
     if err:
         return err
-    # ★ Read the body (up to 8 MiB) before taking the slot: reading waits on the phone's upload, and the
-    #   only slot must not wait on the network. The slot covers decompressing, checking and converting.
-    try:
-        raw = payload.read_raw(request, CONVERT_MAX_COMPRESSED)
-    except payload.PayloadError as exc:
-        return _error(exc.status, exc.code, str(exc))
-    gzipped = payload.is_gzipped(request)
-    if not _convert_slot.acquire(timeout=30):
-        return _error(503, "busy", "轉換服務忙碌中，請稍後再試")
-    try:
-        try:
-            data = payload.decode_json(raw, gzipped, CONVERT_MAX_DECOMPRESSED)
-        except payload.PayloadError as exc:
-            return _error(exc.status, exc.code, str(exc))
-        version = data.get("format_version") if isinstance(data, dict) else None
-        if isinstance(version, bool) or not isinstance(version, int):
-            return _error(400, "bad_request", "內容格式不對")
-        if version == export_formats.CURRENT:
-            return _error(409, "already_current", "這個檔案已經是最新格式，不需要轉換")
-        if version not in export_formats.DEFINITIONS or version > export_formats.CURRENT:
-            return _error(400, "unsupported_format", "不支援這個格式版本")
-        # A lone surrogate can't be written back as UTF-8: refuse before a conversion is counted.
-        if textutil.contains(data, textutil.UNENCODABLE):
-            return _invalid_file(["檔案裡有無法處理的字元"])
-        errors = export_formats.validate(data, version)
-        if errors:
-            return _invalid_file(errors[:20])
-        if not convert_quota.try_take(claims["sub"]):
-            return _error(429, "daily_limit", "今天的轉換次數已經用完，明天會自動恢復")
-        try:
-            converted, missing = export_formats.convert(data)
-            if not missing and export_formats.validate(converted):
-                raise ValueError("the converted data fails the latest format")
-        except Exception as exc:  # noqa: BLE001 - a converter bug: give the conversion back
-            # Only the type and where it happened: the message could quote the diary.
-            where = traceback.extract_tb(exc.__traceback__)[-1]
-            log.error("format conversion failed from v%s: %s at %s:%s",
-                      version, type(exc).__name__, Path(where.filename).name, where.lineno)
-            convert_quota.give_back(claims["sub"])
-            return _error(500, "convert_failed", "轉換失敗，請把這個問題回報給我們")
-        return _gzip_json({"format_version": export_formats.CURRENT, "data": converted, "missing": missing})
-    finally:
-        _convert_slot.release()
-
-
-def _invalid_file(errors: list[str]):
-    return jsonify({"error": "檔案內容不符合格式", "code": "invalid_file", "errors": errors}), 422
-
+    return converter.answer(request, claims["sub"])

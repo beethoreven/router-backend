@@ -218,7 +218,7 @@ def test_opening_a_feedback_report_is_recorded_without_the_address(client, admin
     assert client.post("/api/v1/feedback", json=report,
                        headers=pass_headers("u1", "user@example.com")).status_code == 201
     h = admin_headers(admin_token)
-    assert client.get("/api/admin/feedback", headers=h).status_code == 200    # 列表:不記
+    assert client.get("/api/admin/feedback", headers=h).status_code == 200
     assert client.get(f"/api/admin/feedback/{fid}", headers=h).status_code == 200
     missing = str(uuid.uuid4())
     assert client.get(f"/api/admin/feedback/{missing}", headers=h).status_code == 404
@@ -228,7 +228,8 @@ def test_opening_a_feedback_report_is_recorded_without_the_address(client, admin
         ("admin@example.com", "admin.get_feedback", f"feedback_id={missing}", "failed"),
         ("admin@example.com", "admin.get_feedback", f"feedback_id={fid}", "ok"),
     ]
-    assert rows[2]["action"] == "admin.login"
+    assert (rows[2]["action"], rows[2]["target"]) == ("admin.list_feedback", "page=1")
+    assert rows[3]["action"] == "admin.login"
     assert "user@example.com" not in str(rows) and "月曆" not in str(rows)
     # 沒有 session:什麼都讀不到,也不記。
     assert client.get(f"/api/admin/feedback/{fid}").status_code == 401

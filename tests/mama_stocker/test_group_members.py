@@ -1,11 +1,12 @@
 """群組名單：誰會被記、什麼時候刪；LINE ID 的形狀。"""
 
 import logging
+from contextlib import contextmanager
 
 import psycopg
 import pytest
 
-from apps.mama_stocker.db import speakers, users
+from apps.mama_stocker.db import connection, speakers, users
 from apps.mama_stocker.line_utils import client, handler, ids
 
 AMY = "U" + "a" * 32        # 已開通
@@ -63,7 +64,11 @@ def test_name_lookup_refuses_ids_that_would_change_the_url(monkeypatch):
 
 @pytest.fixture
 def db_calls(monkeypatch):
-    """speakers 的讀寫換成只記下呼叫；LINE 查名字一律回「某人」；只有 AMY 開通。"""
+    """speakers 的讀寫換成只記下呼叫；LINE 查名字一律回「某人」；只有 AMY 開通。
+
+    手上的名單是過期的（conftest），重讀就失敗：已開通的人在群組裡說的每一句都會走到這裡，不能每一句都
+    為了確認名單去連資料庫。
+    """
     log = []
     monkeypatch.setattr(speakers, "record",
                         lambda uid, gid, name, via: log.append(("record", uid, gid, name, via)))
@@ -71,7 +76,11 @@ def db_calls(monkeypatch):
                         lambda uids, group_id=None: log.append(("forget", list(uids), group_id)))
     monkeypatch.setattr(speakers, "forget_group", lambda gid: log.append(("forget_group", gid)))
     monkeypatch.setattr(client, "group_member_name", lambda gid, uid: "某人")
-    monkeypatch.setattr(users, "_load", lambda: frozenset({AMY}))
+    monkeypatch.setattr(users, "_allowed", frozenset({AMY}))
+
+    def no_reload():
+        raise AssertionError("記群組成員不該重讀名單")
+    monkeypatch.setattr(users, "_load", no_reload)
     return log
 
 
@@ -156,28 +165,82 @@ def test_memory_keeps_only_people_seen_within_a_day(clock):
     assert set(speakers._recorded) == {OTHER}
 
 
-def test_repeated_blocking_reaches_the_database_once_a_day(db_calls, clock):
-    """封鎖、解除封鎖可以一直重複：每一次都連資料庫的話，一個人就能讓資料庫一直醒著。"""
-    event = {"type": "unfollow", "source": {"type": "user", "userId": NEW}}
+# ── 一天最多連幾次資料庫（假的連線，只數次數）──────────────────────
+
+class _FakeDatabase:
+    """數連了幾次。rows 是讀整張表時會讀到的人；down 是連不上。"""
+
+    def __init__(self):
+        self.opened, self.rows, self.down = 0, [], False
+
+    @contextmanager
+    def connection(self):
+        self.opened += 1
+        if self.down:
+            raise ConnectionError("連不上")
+        yield self
+
+    @contextmanager
+    def cursor(self):
+        yield self
+
+    def execute(self, sql, params=()):
+        pass
+
+    def fetchall(self):
+        return self.rows
+
+
+@pytest.fixture
+def database(monkeypatch):
+    fake = _FakeDatabase()
+    monkeypatch.setattr(connection, "connection", fake.connection)
+    return fake
+
+
+def test_leaving_or_blocking_without_being_recorded_does_not_reach_the_database(database):
+    """退出群組、封鎖、把 bot 移出群組，誰都能一直重複做。只有第一次會連：讀表裡有誰。"""
     for _ in range(3):
-        handler.track_group_members(event)
-    assert db_calls == [("forget", [NEW], None)]
-    clock[0] += speakers._RECORD_EVERY
-    handler.track_group_members(event)
-    assert db_calls == [("forget", [NEW], None)] * 2
+        speakers.forget([NEW])
+        speakers.forget([NEW], group_id=GROUP)
+        speakers.forget_group(GROUP)
+    assert database.opened == 1
 
 
-def test_failed_block_deletion_is_tried_again(monkeypatch, clock):
-    tries = []
+def test_joining_and_leaving_over_and_over_is_limited_per_day(database):
+    speakers.forget([NEW])
+    for _ in range(speakers.RECORDS_PER_DAY * 2):
+        speakers.record(NEW, GROUP, None, "joined")
+        speakers.forget([NEW], group_id=GROUP)
+    assert database.opened == 1 + 2 * speakers.RECORDS_PER_DAY
 
-    def down(uids, group_id=None):
-        tries.append(1)
-        raise ConnectionError("連不上")
-    monkeypatch.setattr(speakers, "forget", down)
-    for _ in range(2):
+
+def test_after_the_daily_limit_line_is_not_asked_for_names(database, monkeypatch):
+    asked = []
+    monkeypatch.setattr(client, "group_member_name", lambda gid, uid: asked.append(uid))
+    for i in range(speakers.RECORDS_PER_DAY + 5):
+        handler.track_group_members({"type": "message", "source": _in_group(f"U{i:032x}")})
+    assert len(asked) == database.opened == speakers.RECORDS_PER_DAY
+
+
+def test_failed_writes_are_tried_again(database):
+    """資料庫連不上時：沒記成的不算進當天的次數，沒刪成的下一個事件會再刪。"""
+    database.down = True
+    for _ in range(speakers.RECORDS_PER_DAY + 1):
         with pytest.raises(ConnectionError):
-            speakers.forget_blocker(NEW)
-    assert len(tries) == 2
+            speakers.record(NEW, GROUP, None, "message")
+    database.down, database.rows = False, [(NEW, GROUP)]
+    speakers.record(NEW, GROUP, None, "message")
+    assert speakers.already_recorded(NEW)
+
+    speakers.forget([OTHER])                 # 讀進表裡有誰
+    database.down = True
+    with pytest.raises(ConnectionError):
+        speakers.forget([NEW])
+    database.down, before = False, database.opened
+    speakers.forget([NEW])
+    assert database.opened == before + 1
+    assert not speakers.already_recorded(NEW)
 
 
 # ── 真的資料庫（要 TEST_DATABASE_URL）─────────────────────────────
@@ -246,3 +309,12 @@ def test_bot_removed_from_a_group_deletes_that_group(mama_stocker_db):
     assert _rows(mama_stocker_db) == [OTHER]
     assert not speakers.already_recorded(NEW)
     assert speakers.already_recorded(OTHER)
+
+
+def test_people_recorded_before_a_restart_are_still_deleted(mama_stocker_db):
+    speakers.record(NEW, GROUP, None, "message")
+    speakers.record(OTHER, GROUP_B, None, "message")
+    speakers._rows = None                    # 重新啟動：這個行程不記得表裡有誰
+    speakers._recorded.clear()
+    speakers.forget([NEW], group_id=GROUP)
+    assert _rows(mama_stocker_db) == [OTHER]

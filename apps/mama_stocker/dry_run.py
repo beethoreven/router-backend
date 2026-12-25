@@ -10,6 +10,8 @@
     MAMA_STOCKER__DRY_RUN_USER_ID       假裝是誰在問：要是 users 表裡開通過的 userId，不然只會回「沒有權限」
 
 試跑問不到「群組名單」（見 line_utils/handler.py）。
+一次最多 10 則、同一時間只跑一個、一天最多 200 次，超過會回 413 或 429（見 app.py 的 _dry_run）；這個工具一則
+送一次。走勢圖的網址是真的，但十分鐘後失效。
 """
 
 from __future__ import annotations

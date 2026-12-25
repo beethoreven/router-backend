@@ -135,7 +135,7 @@ def test_problem_with_logs_and_admin_can_read_them(client, admin_token):
     assert client.post("/api/v1/feedback", json=body, headers=pass_headers()).status_code == 201
     h = admin_headers(admin_token)
     listing = client.get("/api/admin/feedback?kind=problem", headers=h).get_json()
-    assert listing["total"] == 1 and listing["items"][0]["email"] == "mom@example.com"
+    assert listing["total"] == 1 and "email" not in listing["items"][0]
     detail = client.get(f"/api/admin/feedback/{body['id']}", headers=h).get_json()
     assert detail["logs"] == logs
     assert client.patch(f"/api/admin/feedback/{body['id']}", headers=h,

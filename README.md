@@ -59,17 +59,19 @@ API 每個 App 不同，留在各自的 App；跟 API 沒有直接關係的安�
 | `google_auth` | 驗 Google ID Token：形狀與 `kid` 先擋、Google 公鑰快取、抓公鑰 10 秒逾時；「無效」回 None、「Google 連不上」丟 `VerificationUnavailable`（回 503，不登出） |
 | `app_pass` | App 自己的無狀態登入通行證（HMAC、180 天、30 天後換新） |
 | `pass_revocations` | 「登出所有裝置」：某個帳號在某個時間以前拿到的通行證都失效；每個帳號只存一個時間（帳號編號存的是加了金鑰的雜湊），讀進記憶體，驗通行證不查資料庫 |
-| `admin_auth` | 管理後台：session（只存 token 的 SHA-256、滑動到期，可另設從登入算起的絕對效期）、管理員名單、`require_admin` 門 |
+| `admin_auth` | 管理後台：session（只存 token 的 SHA-256、滑動到期，可另設從登入算起的絕對效期）、管理員名單（登入時先看記憶體裡的副本，不是管理員的不查資料庫）、`require_admin` 門 |
 | `audit_log` | 管理後台的操作紀錄：每個寫入與被拒絕的請求，以及 App 指定要記的讀取（例如打開一則意見回饋），不記內容與 IP |
 | `database` | 每次開一條連線、每個 App 與整個行程兩層上限、逾時、advisory lock 下建表一次 |
-| `payload` | 請求大小上限、gzip 解壓上限（防壓縮炸彈） |
-| `quota` | 每人每天的次數（記憶體、台北時間） |
+| `payload` | 請求大小上限、解析後最多幾個值、gzip 解壓上限（防壓縮炸彈） |
+| `quota` | 每人每天的次數、今天收過的編號（記憶體、台北時間） |
+| `own_links` | 連結是不是 App 自己的網站或 GitHub Release 頁面（後台存更新連結時用） |
 | `ip_limit` | 從 Render 前面的代理標頭讀出真正的來源 IP（偽造的 `X-Forwarded-For` 換不掉）、每個 IP 的次數上限與封鎖；IP 只當記憶體裡計數的鍵 |
 | `rejections` | 被拒絕的請求只計數，每分鐘一行彙總 |
 | `snapshot_cache` | 公用資料的記憶體副本，熱路徑不碰資料庫 |
 | `flask_app` | `new_app`：統一的 JSON 錯誤、大小上限；`allow_cors`：只收精確的來源 |
 | `feedback_logs` | 意見回饋附的記錄檔：形狀與巢狀深度檢查、整個行程同時只解析一份、後台讀到壞的舊資料改顯示純文字 |
-| `timeutil`、`textutil` | 現在時間、台北的「今天」、版本戳記；字素計數、JSON 巢狀深度 |
+| `old_export` | 把舊版匯出檔轉成最新格式：另開一個有記憶體與時間上限的行程來做，不保存內容；每個帳號一天幾份、同時幾份、一天的回應總量都有上限 |
+| `timeutil`、`textutil` | 現在時間、台北的「今天」、版本戳記；字素計數（時間只隨長度成長）、JSON 巢狀深度 |
 
 只有一個 App 用到的東西留在那個 App，就算跟安全有關也一樣（例如 LINE webhook 簽章）；等第二個 App 也要用，才搬進 `shared/`。`shared/` 的改動會同時影響每個 App。
 
@@ -259,17 +261,19 @@ APIs differ per app and stay in each app; security mechanisms and infrastructure
 | `google_auth` | Verifies Google ID tokens: shape and `kid` checked first, Google's keys cached, 10 s timeout on fetching them; "invalid" returns None, "Google unreachable" raises `VerificationUnavailable` (answered 503, no sign-out) |
 | `app_pass` | Each app's own stateless sign-in pass (HMAC, 180 days, renewed after 30) |
 | `pass_revocations` | "Sign out of all devices": the passes an account got before a given time stop working; one time stored per account (the account id as a keyed hash), read into memory, so checking a pass needs no database lookup |
-| `admin_auth` | Admin dashboards: sessions (only the token's SHA-256 is stored, sliding expiry, optionally an absolute limit counted from sign-in), the admin list, the `require_admin` gate |
+| `admin_auth` | Admin dashboards: sessions (only the token's SHA-256 is stored, sliding expiry, optionally an absolute limit counted from sign-in), the admin list (sign-in goes by a copy in memory first, so a non-admin costs no database lookup), the `require_admin` gate |
 | `audit_log` | The admin dashboards' audit log: every write and every refused request, plus the reads an app marks (such as opening one feedback report), without contents or IPs |
 | `database` | One connection per use, two caps (per app and per process), timeouts, tables created once under an advisory lock |
-| `payload` | Request size limit and a gzip decompression limit (against compression bombs) |
-| `quota` | Per-person daily counts (in memory, Taipei time) |
+| `payload` | Request size limit, how many values a body may hold once parsed, and a gzip decompression limit (against compression bombs) |
+| `quota` | Per-person daily counts and the ids taken today (in memory, Taipei time) |
+| `own_links` | Whether a link leads to an app's own website or GitHub releases (for the update link saved in an admin console) |
 | `ip_limit` | Reads the caller's real IP from the headers of the proxies in front of Render (a forged `X-Forwarded-For` doesn't change it); per-IP limits and blocking; an IP is only a counting key in memory |
 | `rejections` | Refused requests are only counted, summarised in one line per minute |
 | `snapshot_cache` | In-memory copy of public data so hot paths skip the database |
 | `flask_app` | `new_app`: uniform JSON errors and size limit; `allow_cors`: exact origins only |
 | `feedback_logs` | The log bundle attached to feedback: shape and nesting checks, one parsed at a time in the whole process, broken old reports shown as text in the admin console |
-| `timeutil`, `textutil` | Current time, Taipei's "today", version stamps; grapheme counting, JSON nesting depth |
+| `old_export` | Converts an old export file to the latest format in a process of its own with limits on memory and time, keeping nothing; files per account and day, files at once and a day's answers are limited |
+| `timeutil`, `textutil` | Current time, Taipei's "today", version stamps; grapheme counting (time grows only with length), JSON nesting depth |
 
 Code only one app needs stays in that app, even when it is security-related (for example LINE webhook signatures); it moves into `shared/` once a second app needs it. A change in `shared/` affects every app at once.
 

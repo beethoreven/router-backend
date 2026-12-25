@@ -15,19 +15,23 @@ def _ttl(seconds):
     config.set_current(replace(config.get(), auth_cache_ttl_seconds=seconds))
 
 
+def _allowed(uid):
+    return users.access(uid) == users.ALLOWED
+
+
 # ── 權限快取（不連資料庫）────────────────────────────────────────
 
 def test_stale_list_is_used_and_logged_when_db_fails(monkeypatch, caplog):
     _ttl(0)
     monkeypatch.setattr(users, "_load", lambda: frozenset({"Uamy"}))
-    assert users.is_allowed("Uamy")
+    assert _allowed("Uamy")
 
     def down():
         raise ConnectionError("連不上")
     monkeypatch.setattr(users, "_load", down)
     with caplog.at_level(logging.WARNING, logger=users.log.name):
-        assert users.is_allowed("Uamy")
-        assert not users.is_allowed("Ustranger")
+        assert _allowed("Uamy")
+        assert not _allowed("Ustranger")
     assert "沿用" in caplog.text
 
 
@@ -38,8 +42,8 @@ def test_no_list_and_db_down_waits_before_retrying(monkeypatch):
         tries.append(1)
         raise ConnectionError("連不上")
     monkeypatch.setattr(users, "_load", down)
-    assert not users.is_allowed("Uamy")
-    assert not users.is_allowed("Uamy")
+    assert not _allowed("Uamy")
+    assert not _allowed("Uamy")
     assert len(tries) == 1
 
 
@@ -47,15 +51,15 @@ def test_cache_ttl_comes_from_config(monkeypatch):
     loads = []
     monkeypatch.setattr(users, "_load", lambda: loads.append(1) or frozenset({"Uamy"}))
     _ttl(3600)
-    users.is_allowed("Uamy")
-    users.is_allowed("Uamy")
+    _allowed("Uamy")
+    _allowed("Uamy")
     assert len(loads) == 1
 
 
 def test_no_database_url_means_nobody_is_allowed(monkeypatch):
     config.set_current(replace(config.get(), database_url=""))
     monkeypatch.setattr(users, "_load", lambda: frozenset({"Uamy"}))
-    assert not users.is_allowed("Uamy")
+    assert not _allowed("Uamy")
 
 
 def test_stale_list_is_dropped_after_max_stale(monkeypatch, caplog):
@@ -64,21 +68,21 @@ def test_stale_list_is_dropped_after_max_stale(monkeypatch, caplog):
     monkeypatch.setattr(users.time, "monotonic", lambda: now[0])
     _ttl(60)
     monkeypatch.setattr(users, "_load", lambda: frozenset({"Uamy"}))
-    assert users.is_allowed("Uamy")
+    assert _allowed("Uamy")
 
     def down():
         raise ConnectionError("連不上")
     monkeypatch.setattr(users, "_load", down)
     now[0] += users._MAX_STALE - 60      # 一小時內：沿用
-    assert users.is_allowed("Uamy")
+    assert _allowed("Uamy")
     now[0] += 120                        # 超過一小時：丟掉，所有人都擋
     with caplog.at_level(logging.WARNING, logger=users.log.name):
-        assert not users.is_allowed("Uamy")
+        assert not _allowed("Uamy")
     assert "丟掉" in caplog.text
     assert users.access("Uamy") == users.UNKNOWN   # 擋的理由是「名單讀不到」，不是「沒開通」
     now[0] += 61                         # 資料庫回來了
     monkeypatch.setattr(users, "_load", lambda: frozenset({"Uamy"}))
-    assert users.is_allowed("Uamy")
+    assert _allowed("Uamy")
 
 
 def test_access_tells_an_unreadable_list_apart_from_not_allowed(monkeypatch):
@@ -98,6 +102,39 @@ def test_no_database_url_is_denied_not_unknown():
     """沒設資料庫是設定錯誤，稍後再試也不會好，所以照舊回「沒有權限」。"""
     config.set_current(replace(config.get(), database_url=""))
     assert users.access("Uamy") == users.DENIED
+
+
+def test_strangers_share_a_daily_number_of_reloads(monkeypatch):
+    """任何加了好友的人都能一直傳訊息：每一句都重讀名單的話，一個人就能讓資料庫一直醒著。"""
+    _ttl(0)      # 名單每一次都是過期的
+    active, loads = {"Uamy"}, []
+    monkeypatch.setattr(users, "_load", lambda: loads.append(1) or frozenset(active))
+    assert _allowed("Uamy")
+    loads.clear()
+    active.add("Unew")                       # 剛開通的人不在手上的名單裡，還是一傳訊息就能用
+    assert _allowed("Unew")
+    for i in range(users.STRANGER_RELOADS_PER_DAY * 2):
+        assert users.access(f"Ustranger{i}") == users.DENIED
+    assert len(loads) == users.STRANGER_RELOADS_PER_DAY
+
+    active.add("Ulate")
+    assert not _allowed("Ulate")             # 今天的次數用完了，不會為他重讀
+    assert _allowed("Uamy")                  # 已開通的人不受限：照樣重讀，新開通的人也跟著生效
+    assert _allowed("Ulate")
+
+
+def test_a_failed_reload_does_not_use_up_the_daily_number(monkeypatch):
+    _ttl(0)
+    monkeypatch.setattr(users, "_load", lambda: frozenset({"Uamy"}))
+    assert _allowed("Uamy")
+
+    def down():
+        raise ConnectionError("連不上")
+    monkeypatch.setattr(users, "_load", down)
+    for _ in range(users.STRANGER_RELOADS_PER_DAY + 1):
+        assert not _allowed("Unew")
+    monkeypatch.setattr(users, "_load", lambda: frozenset({"Uamy", "Unew"}))
+    assert _allowed("Unew")
 
 
 # ── 群組名單的「剛加入」────────────────────────────────────────

@@ -1,20 +1,22 @@
-"""shared.database caps, shared.payload, shared.quota, shared.rejections, shared.snapshot_cache,
-shared.flask_app — the parts that need no real database."""
+"""shared.database caps, shared.payload, shared.textutil, shared.quota, shared.admin_auth's copy of the admin
+list, shared.rejections, shared.snapshot_cache, shared.flask_app — the parts that need no real database."""
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import threading
+import time
 
 import pytest
 from flask import abort, request
 
 from shared import database as database_module
-from shared import payload, timeutil
+from shared import admin_auth, payload, textutil, timeutil
 from shared.database import Database, DatabaseBusy, DatabaseNotConfigured
 from shared.flask_app import allow_cors, new_app
 from shared.google_auth import VerificationUnavailable
-from shared.quota import DailyCounter
+from shared.quota import DailyCounter, DailyIds
 from shared.rejections import RejectionLog
 from shared.snapshot_cache import SnapshotCache
 
@@ -101,6 +103,40 @@ def test_deeply_nested_json_is_a_400_not_a_500():
     assert info.value.status == 400
 
 
+def test_values_are_counted_before_a_body_is_parsed(monkeypatch):
+    raw = b"[" + b"{}," * 100 + b"0]"  # 201 commas and opening brackets
+    assert len(payload.decode_json(raw, gzipped=False, max_items=201)) == 101
+    monkeypatch.setattr(payload.json, "loads", lambda *_a, **_k: pytest.fail("parsed"))
+    with pytest.raises(payload.PayloadError) as info:
+        payload.decode_json(raw, gzipped=False, max_items=200)
+    assert info.value.status == 413
+
+
+# ── textutil ──
+
+@pytest.mark.parametrize("text, count", [
+    ("", 0), ("a", 1), ("全知筆記", 4), ("\r\n", 1), ("e\u0301", 1), ("\U0001F44D\U0001F3FD", 1),
+    ("\U0001F468\u200d\U0001F469\u200d\U0001F467", 1),
+    # Flags are pairs of regional indicators, taken from the start of their run.
+    ("\U0001F1F9\U0001F1FC" * 3, 3), ("\U0001F1F9\U0001F1FC\U0001F1F9", 2), ("\U0001F1F9\U0001F1FC\u0301x", 2),
+    ("\U0001F1F9\U0001F1FC\u200d\U0001F469", 2), ("\u0600\U0001F1F9\U0001F1FC", 1),
+])
+def test_characters_as_people_count_them(text, count):
+    assert textutil.graphemes(text) == count
+
+
+def test_counting_takes_time_only_by_the_length():
+    start = time.monotonic()
+    assert textutil.graphemes("\U0001F1F9" * 397_501) == 198_751
+    assert time.monotonic() - start < 3
+
+
+def test_longer_than_also_limits_the_size():
+    assert not textutil.longer_than("字" * 10, 10) and textutil.longer_than("字" * 11, 10)
+    assert not textutil.longer_than("a" + "\u0301" * 199, 10)
+    assert textutil.longer_than("a" + "\u0301" * 200, 10), "one character, but more than ten ever need"
+
+
 # ── quota ──
 
 def test_daily_counter_resets_at_taipei_midnight(monkeypatch):
@@ -114,6 +150,62 @@ def test_daily_counter_resets_at_taipei_midnight(monkeypatch):
     assert counter.try_take("u") and counter.used("u") == 2
     clock["now"] = datetime(2026, 11, 11, 16, 0, tzinfo=timezone.utc)  # 00:00 Taipei, next day
     assert counter.used("u") == 0 and counter.try_take("u")
+
+
+def test_daily_ids_are_kept_per_person_until_taipei_midnight(monkeypatch):
+    from datetime import date
+
+    day = {"now": date(2026, 12, 25)}
+    monkeypatch.setattr(timeutil, "taipei_today", lambda: day["now"])
+    ids = DailyIds()
+    ids.add("u", "a")
+    ids.add("u", "a")
+    assert ids.has("u", "a") and ids.count("u") == 1
+    assert not ids.has("other", "a") and ids.count("other") == 0
+    day["now"] = date(2026, 12, 26)
+    assert not ids.has("u", "a") and ids.count("u") == 0
+
+
+# ── the copy of the admin list ──
+
+def test_the_admin_list_is_read_once_and_again_after_a_change(monkeypatch):
+    listed, reads, during = ["a@example.com"], [], []
+
+    class Db:
+        @contextlib.contextmanager
+        def connection(self):
+            yield self
+
+        cursor = connection
+
+    auth = admin_auth.AdminAuth("x", database=Db(), purpose=b"x", secret=lambda: "s", first_admin=lambda: "",
+                                idle_days=lambda: 1, cache_ttl=lambda: 1)
+
+    def list_all(_cur):
+        reads.append(1)
+        rows = [{"email": e} for e in listed]
+        for change in during:
+            change()
+        return rows
+
+    monkeypatch.setattr(auth.admins, "list_all", list_all)
+    assert auth.may_sign_in("a@example.com") and not auth.may_sign_in("b@example.com")
+    assert len(reads) == 1
+
+    # Changed while it was being read: that answer isn't kept for the next one.
+    auth.forget_all()
+    during.append(auth.forget_all)
+    assert not auth.may_sign_in("b@example.com")
+    during.clear()
+    listed.append("b@example.com")
+    assert auth.may_sign_in("b@example.com") and len(reads) == 3
+
+    # A row added by hand is seen a day later at the latest.
+    listed.append("c@example.com")
+    assert not auth.may_sign_in("c@example.com")
+    later = time.monotonic() + admin_auth.LIST_MAX_AGE_SECONDS + 1
+    monkeypatch.setattr(admin_auth.time, "monotonic", lambda: later)
+    assert auth.may_sign_in("c@example.com")
 
 
 # ── rejections ──

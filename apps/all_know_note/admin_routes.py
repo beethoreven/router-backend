@@ -23,8 +23,10 @@ bp = Blueprint("note_admin", __name__, url_prefix="/api/admin")
 audit.attach(bp)  # every write here, and every 403, gets an audit row (shared.audit_log)
 
 ADMIN_MAX_BODY = 256 * 1024
-# Login has to ask the database "is this an admin?", and any real Google account can try; attempts per
-# account per day are capped in memory first so retries can't keep waking the database.
+# Signing in needs no session, so anyone can send this: only room for a Google credential (at most 8 KB).
+LOGIN_MAX_BODY = 16 * 1024
+# Any real Google account can try to sign in. One that isn't an admin is turned away from memory
+# (admin.may_sign_in); this caps how often an admin's own account reaches the database.
 login_attempts = DailyCounter(lambda: 30)
 
 
@@ -32,8 +34,8 @@ def _error(status: int, code: str, message: str):
     return jsonify({"error": message, "code": code}), status
 
 
-def _body() -> dict:
-    data = payload.read_json(request, ADMIN_MAX_BODY)
+def _body(max_bytes: int = ADMIN_MAX_BODY) -> dict:
+    data = payload.read_json(request, max_bytes)
     if not isinstance(data, dict):
         raise payload.PayloadError("內容格式不對")
     # Postgres takes neither NUL nor a lone surrogate: refused here, not as a 500 at the write.
@@ -77,7 +79,7 @@ def login():
     cfg = config.get()
     if not admin.enabled() or not cfg.google_client_id:
         return _error(503, "not_configured", "後端還沒設定登入")
-    body = _body()
+    body = _body(LOGIN_MAX_BODY)
     claims = google_auth.verify(body.get("credential"), cfg.google_client_id)
     if claims is None:
         rejections.note("admin login: invalid Google token")
@@ -85,12 +87,15 @@ def login():
     if not login_attempts.try_take(claims["sub"]):
         rejections.note("admin login: too many")
         return _error(429, "too_many", "登入嘗試太多次，明天再試")
+    # Not recorded when refused: the privacy policy says sign-in credentials aren't kept, and a non-admin's
+    # email would be. Only admins get an audit row for signing in.
+    refused = _error(403, "forbidden", "這個帳號不是管理員")
+    if not admin.may_sign_in(claims["email"]):
+        return refused
     with db.connection() as conn:
         with conn.cursor() as cur:
             if not admin.admins.is_admin(cur, claims["email"]):
-                # Not recorded: the privacy policy says sign-in credentials aren't kept, and a non-admin's
-                # email would be. Only admins get an audit row for signing in.
-                return _error(403, "forbidden", "這個帳號不是管理員")
+                return refused
             g.audit_actor = claims["email"]
             admin.sessions.purge_expired(cur)
             token = admin.sessions.create(cur, claims["email"])
@@ -164,6 +169,7 @@ def overview():
 @bp.post("/cache/reload")
 @require_admin
 def reload_cache():
+    admin.forget_all()  # with the admin list: one added to the table by hand can sign in at once
     cache.public.reload()
     return jsonify(cache.status())
 
@@ -253,6 +259,9 @@ def list_feedback():
         page = max(int(request.args.get("page", "1")), 1)
     except ValueError:
         page = 1
+    # Recorded like opening a report: it shows the beginning of what people wrote.
+    g.audit_read = True
+    g.audit_target = f"page={page}"
 
     def _list(cur):
         feedback_db.purge_old(cur)

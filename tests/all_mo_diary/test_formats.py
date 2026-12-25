@@ -138,3 +138,15 @@ def test_a_format_1_file_reaches_the_latest_format():
     assert missing == [] and new["format_version"] == CUR
     assert all(d["mood"] is None for d in new["diaries"])
     assert export_formats.validate(new) == []
+
+
+def test_checking_stops_when_the_list_of_errors_is_full():
+    data = load_sample(CUR) | {f"{i}" + "x" * 1000: 1 for i in range(1000)}
+    errors = export_formats.validate(data)
+    assert len(errors) == 50 and all(len(e) < 60 for e in errors), "and a name from the file is cut short"
+
+
+def test_a_body_nested_too_deep_is_an_error():
+    data = load_sample(CUR)
+    _diary(data)["body"] = "[" * 200_000
+    assert any("內文不是正確的格式" in e for e in export_formats.validate(data))

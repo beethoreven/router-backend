@@ -26,8 +26,10 @@ bp = Blueprint("admin", __name__, url_prefix="/api/admin")
 audit.attach(bp)  # 這裡的每一次寫入與認得出帳號的 403 都會留下操作紀錄
 
 ADMIN_MAX_BODY = 256 * 1024
-# 後台登入要查資料庫(是不是管理員);任何真的 Google 帳號都能來試,所以先在記憶體限制
-# 每個帳號每天的嘗試次數,超過就不碰資料庫(有效的 Google 帳號一直重試,也不會一直叫醒資料庫)。
+# 登入不需要任何憑證就能送,只留 Google 登入憑證(最多 8 KB)需要的大小。
+LOGIN_MAX_BODY = 16 * 1024
+# 任何真的 Google 帳號都能來試後台登入。不是管理員的由記憶體裡的名單擋下(admin.may_sign_in);
+# 這裡限制管理員自己的帳號每天能連幾次資料庫。
 login_attempts = DailyCounter(lambda: 30)
 
 
@@ -35,8 +37,8 @@ def _error(status: int, code: str, message: str):
     return jsonify({"error": message, "code": code}), status
 
 
-def _body() -> dict:
-    data = payload.read_json(request, ADMIN_MAX_BODY)
+def _body(max_bytes: int = ADMIN_MAX_BODY) -> dict:
+    data = payload.read_json(request, max_bytes)
     if not isinstance(data, dict):
         raise payload.PayloadError("內容格式不對")
     # 存不進資料庫的字(NUL、落單的代理字元)先擋掉,不然寫入時會變成 500。
@@ -75,7 +77,7 @@ def login():
     不寫進資料庫,所以非管理員被拒的那一次不能留下 Email(沒有帳號的 403 不會記)。"""
     if not admin.enabled() or not config.get().google_client_id:
         return _error(503, "not_configured", "後端還沒設定登入")
-    body = _body()
+    body = _body(LOGIN_MAX_BODY)
     claims = google_auth.verify(body.get("credential"), config.get().google_client_id)
     if claims is None:
         rejections.note("後台登入憑證無效")
@@ -83,10 +85,13 @@ def login():
     if not login_attempts.try_take(claims["sub"]):
         rejections.note("後台登入嘗試過多")
         return _error(429, "too_many", "登入嘗試太多次，明天再試")
+    refused = _error(403, "forbidden", "這個帳號不是管理員")
+    if not admin.may_sign_in(claims["email"]):
+        return refused
     with db.connection() as conn:
         with conn.cursor() as cur:
             if not admin.admins.is_admin(cur, claims["email"]):
-                return _error(403, "forbidden", "這個帳號不是管理員")
+                return refused
             g.audit_actor = claims["email"]
             admin.sessions.purge_expired(cur)
             token = admin.sessions.create(cur, claims["email"])
@@ -257,6 +262,7 @@ def publish(dataset: str):
 @bp.post("/cache/reload")
 @require_admin
 def reload_cache():
+    admin.forget_all()  # 連同管理員名單:用 SQL 直接加進資料表的人馬上就能登入
     cache.public.reload()
     return jsonify(cache.status())
 
@@ -310,6 +316,9 @@ def list_feedback():
         page = max(int(request.args.get("page", "1")), 1)
     except ValueError:
         page = 1
+    # 跟打開單則一樣要留紀錄:清單看得到每則意見回饋的開頭。
+    g.audit_read = True
+    g.audit_target = f"page={page}"
     with db.connection() as conn:
         with conn.cursor() as cur:
             feedback_db.purge_old(cur)

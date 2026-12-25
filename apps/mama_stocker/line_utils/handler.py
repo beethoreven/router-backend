@@ -16,6 +16,7 @@ from . import client
 from . import commands
 from . import ids
 from .images import ImageReply
+from ..rejections import rejections
 from ..stock_utils import market
 
 log = logging.getLogger(__name__)
@@ -74,7 +75,7 @@ def track_group_members(event: dict) -> None:
         unfollow      有人封鎖 bot（一對一的事件，source 是那個人）           → 刪
 
     記：同一個人一天最多記一次——那一次會多打一支 LINE API 查名字、連一次資料庫；同一天之內
-    他說的其他每一句都直接略過（見 db/speakers.py 的 _RECORD_EVERY）。
+    他說的其他每一句都直接略過。所有人加起來一天也有上限（見 db/speakers.py 的「一天最多連幾次資料庫」）。
 
     ID 一律先過 ids 的形狀檢查，形狀不對的當作沒有：它們會拿去組 LINE API 的網址、寫進資料庫。
     """
@@ -83,7 +84,7 @@ def track_group_members(event: dict) -> None:
     if kind == "unfollow":
         uid = ids.user_id(source.get("userId"))
         if uid:
-            speakers.forget_blocker(uid)
+            speakers.forget([uid])
         return
     if source.get("type") != "group":
         return
@@ -107,7 +108,9 @@ def track_group_members(event: dict) -> None:
         return
     for raw_uid, via in found:
         uid = ids.user_id(raw_uid)
-        if not uid or speakers.already_recorded(uid) or users.is_allowed(uid):
+        if not uid or speakers.already_recorded(uid) or users.on_list(uid):
+            continue
+        if speakers.daily_limit_reached():
             continue
         name = client.group_member_name(group_id, uid) if group_id else None
         speakers.record(uid, group_id, name, via)
@@ -146,6 +149,8 @@ def handle_command(text: str, *, sender: str | None, private: bool,
     if access == users.UNKNOWN:
         return commands.ACCESS_UNKNOWN
     if access != users.ALLOWED:
+        if not dry_run:
+            rejections.note("沒有權限")
         return commands.NO_PERMISSION
 
     # 只在私訊回：群組裡回的話，別人的 userId 整個群組都看得到。

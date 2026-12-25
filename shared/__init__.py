@@ -4,8 +4,10 @@
     shared.app_pass        our own stateless sign-in pass (what a phone or page keeps after sign-in)
     shared.admin_auth      admin-console sessions, the admin list, and the require_admin gate
     shared.database        one Postgres connection per call, per-app and process-wide caps, schema once
-    shared.payload         request size limits and gzip-bomb-safe decompression
-    shared.quota           per-person daily counters kept in memory (Taipei day)
+    shared.payload         request size limits (bytes and values) and gzip-bomb-safe decompression
+    shared.quota           per-person daily counters and ids kept in memory (Taipei day)
+    shared.own_links       whether a link leads to an app's own website or GitHub releases
+    shared.old_export      converts an old export file in a process of its own, with limits on what it takes
     shared.ip_limit        the caller's real IP behind Render's proxies, and per-IP counters in memory
     shared.rejections      count rejected requests, one summary line a minute
     shared.snapshot_cache  an in-memory copy of public data, reloaded from the database

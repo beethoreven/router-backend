@@ -32,7 +32,9 @@ def verify(body: bytes, header: str | None, secret: str) -> bool:
     ★ 用 hmac.compare_digest 而不是 ==：字串比較會在第一個不同的位元組
       就回傳，回應時間因此洩漏「對了幾個字元」，理論上可以逐位元組猜出
       正確簽章。定時比較沒有這個性質。
+    ★ 比的是 bytes，不是 str：標頭是對方寫的，帶了非 ASCII 字元時 compare_digest 對 str 會拋 TypeError，
+      亂寫的簽章就會變成 500，而不是 401。
     """
     if not header or not secret:
         return False
-    return hmac.compare_digest(sign(body, secret), header)
+    return hmac.compare_digest(sign(body, secret).encode("ascii"), header.encode("utf-8", "replace"))

@@ -6,23 +6,38 @@
     90 天沒再出現      刪
     離開群組          刪，但只刪記在那個群組底下的（他可能還在別的群組）
     bot 被移出群組    刪掉記在那個群組底下的所有人
-    封鎖 bot          刪，同一個人一天最多刪一次（見 _unfollowed）；之後他在群組裡說話，
-                      還是會再被記：那時看得到的就是他在群組裡
+    封鎖 bot          刪；之後他在群組裡說話，還是會再被記：那時看得到的就是他在群組裡
 
 前兩種沒有對應的事件，所以每次讀寫這張表都先順手刪一次（_prune）：記人、查名單、處理離開或
 封鎖都會。過期的列會留到下一次有人讀寫為止；但查名單一定先刪過，名單上不會出現該刪的人。
+
+## 一天最多連幾次資料庫
+
+這些事件誰都送得出來，而且可以一直重複：反覆退出又加入、封鎖又解除、把 bot 拉進群組又移出。每一次都連
+資料庫的話，一個人就能讓資料庫一直醒著（Neon 每被叫醒一次至少醒五分鐘，算用量）。所以：
+
+    記人  所有人加起來一天最多 RECORDS_PER_DAY 次，同一個人一天最多一次（_RECORD_EVERY）
+    刪人  表裡有他才連（_rows）。要先記過才有得刪，所以「記」有上限，「刪」就有上限
 """
 
 from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime
+
+from shared.quota import DailyCounter
 
 from . import connection
 
 # 多久沒再出現就刪。
 KEEP_DAYS = 90
+
+# 所有群組、所有人加起來，一天最多記幾次（台北時間）。查名單一次也只列二十個。
+RECORDS_PER_DAY = 20
+_records = DailyCounter(lambda: RECORDS_PER_DAY)
+_EVERYONE = "everyone"   # DailyCounter 照鍵計數；這裡所有人共用一個
 
 # 同一個人在這個行程裡，隔多久才再記一次（更新 seen_at 與名字）。
 #
@@ -36,12 +51,10 @@ _RECORD_EVERY = 86400
 _recorded: dict[str, float] = {}
 _recorded_lock = threading.Lock()
 
-# userId → 這個行程上次因為他封鎖 bot 而刪他的時刻（monotonic）。
-#
-# 封鎖的事件任何加過好友的人都送得出來，而且可以反覆封鎖、解除封鎖。每一次都連資料庫的話，
-# 一個人就能讓資料庫一直醒著（Neon 每被叫醒一次至少醒五分鐘，算用量）。所以同一個人一天只為
-# 封鎖刪一次：跟「記」一樣，一個沒開通的人一天最多讓資料庫醒一次。
-_unfollowed: dict[str, float] = {}
+# 表裡有誰：userId → 記在哪個群組。第一次要刪人時從資料庫讀一次，之後跟著這個行程的寫入更新。
+# 可以多、不能少：多的（已經在別處刪掉的）只會讓刪除白連一次，少了就會該刪的沒刪。
+_rows: dict[str, str | None] | None = None
+_rows_lock = threading.Lock()
 
 
 def already_recorded(line_user_id: str) -> bool:
@@ -49,6 +62,11 @@ def already_recorded(line_user_id: str) -> bool:
     with _recorded_lock:
         at = _recorded.get(line_user_id)
     return at is not None and time.monotonic() - at < _RECORD_EVERY
+
+
+def daily_limit_reached() -> bool:
+    """今天記的次數用完了：現在記也不會寫入，不必先去問 LINE 他的名字。"""
+    return _records.used(_EVERYONE) >= RECORDS_PER_DAY
 
 
 def _remember(line_user_id: str) -> None:
@@ -60,13 +78,6 @@ def _remember(line_user_id: str) -> None:
         _recorded[line_user_id] = now
 
 
-def _forget_in_memory(line_user_ids) -> None:
-    """資料庫裡刪掉的人，這個行程也要忘掉：不然他再說話時會被當成「今天記過了」而不再記。"""
-    with _recorded_lock:
-        for uid in line_user_ids:
-            _recorded.pop(uid, None)
-
-
 def _prune(cur) -> None:
     """刪掉開通了的人，以及 KEEP_DAYS 天沒再出現的人（見開頭「留多久」）。"""
     cur.execute("DELETE FROM group_speakers s USING users u WHERE u.line_user_id = s.line_user_id")
@@ -75,68 +86,82 @@ def _prune(cur) -> None:
 
 
 def record(line_user_id: str, group_id: str | None, name: str | None, via: str) -> None:
-    """via 是 'message'（說了話）或 'joined'（剛加入）。"""
-    with connection.connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO group_speakers (line_user_id, name, group_id, via)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (line_user_id) DO UPDATE
-                   SET name = COALESCE(EXCLUDED.name, group_speakers.name),
-                       group_id = EXCLUDED.group_id,
-                       seen_at = now()
-                """,
-                (line_user_id, name, group_id, via),
-            )
-            # 寫入之後才刪：停用中的人（users 裡有、但不是啟用中）也會走到這裡，剛寫入的
-            # 那一列要在同一個交易裡刪掉。
-            _prune(cur)
+    """via 是 'message'（說了話）或 'joined'（剛加入）。今天的次數用完了就不記。"""
+    if not _records.try_take(_EVERYONE):
+        return
+    try:
+        with connection.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO group_speakers (line_user_id, name, group_id, via)
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (line_user_id) DO UPDATE
+                       SET name = COALESCE(EXCLUDED.name, group_speakers.name),
+                           group_id = EXCLUDED.group_id,
+                           seen_at = now()
+                    """,
+                    (line_user_id, name, group_id, via),
+                )
+                # 寫入之後才刪：停用中的人（users 裡有、但不是啟用中）也會走到這裡，剛寫入的
+                # 那一列要在同一個交易裡刪掉。
+                _prune(cur)
+    except Exception:
+        _records.give_back(_EVERYONE)   # 沒記成，不算一次：資料庫回來之後要能再記
+        raise
+    with _rows_lock:
+        if _rows is not None:
+            _rows[line_user_id] = group_id
     _remember(line_user_id)
+
+
+def _delete(match: Callable[[str, str | None], bool], sql: str, params: tuple) -> None:
+    """表裡有符合 match(userId, groupId) 的人，才連資料庫執行 sql 把他們刪掉。"""
+    global _rows
+    # 讀整張表的時候也握著鎖：record 寫完要拿到同一把鎖才更新 _rows，同時進行也不會漏掉剛寫的那一列。
+    with _rows_lock:
+        if _rows is None:
+            with connection.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT line_user_id, group_id FROM group_speakers")
+                    _rows = dict(cur.fetchall())
+        gone = {uid: gid for uid, gid in _rows.items() if match(uid, gid)}
+        for uid in gone:
+            del _rows[uid]
+    if not gone:
+        return
+    try:
+        with connection.connection() as conn:
+            with conn.cursor() as cur:
+                _prune(cur)
+                cur.execute(sql, params)
+    except Exception:
+        with _rows_lock:
+            _rows = {**gone, **_rows}   # 沒刪成：放回去，下一個事件會再試
+        raise
+    # 這個行程也要忘掉：不然他再說話時會被當成「今天記過了」而不再記。
+    with _recorded_lock:
+        for uid in gone:
+            _recorded.pop(uid, None)
 
 
 def forget(line_user_ids: list[str], *, group_id: str | None = None) -> None:
     """刪掉這些人。給 group_id 時，只刪記在那個群組底下的（離開一個群組，可能還在別的群組）。"""
     if not line_user_ids:
         return
-    with connection.connection() as conn:
-        with conn.cursor() as cur:
-            _prune(cur)
-            if group_id is None:
-                cur.execute("DELETE FROM group_speakers WHERE line_user_id = ANY(%s)",
-                            (line_user_ids,))
-            else:
-                cur.execute("DELETE FROM group_speakers WHERE line_user_id = ANY(%s) AND group_id = %s",
-                            (line_user_ids, group_id))
-    _forget_in_memory(line_user_ids)
-
-
-def forget_blocker(line_user_id: str) -> None:
-    """有人封鎖 bot：刪掉他，但同一個人一天只刪一次（理由見 _unfollowed）。
-
-    刪成功才算數：資料庫連不上時，下一次封鎖會再試。
-    """
-    now = time.monotonic()
-    with _recorded_lock:
-        at = _unfollowed.get(line_user_id)
-        if at is not None and now - at < _RECORD_EVERY:
-            return
-    forget([line_user_id])
-    with _recorded_lock:
-        for uid in [u for u, t in _unfollowed.items() if now - t >= _RECORD_EVERY]:
-            del _unfollowed[uid]
-        _unfollowed[line_user_id] = now
+    if group_id is None:
+        _delete(lambda uid, gid: uid in line_user_ids,
+                "DELETE FROM group_speakers WHERE line_user_id = ANY(%s)", (line_user_ids,))
+    else:
+        _delete(lambda uid, gid: uid in line_user_ids and gid == group_id,
+                "DELETE FROM group_speakers WHERE line_user_id = ANY(%s) AND group_id = %s",
+                (line_user_ids, group_id))
 
 
 def forget_group(group_id: str) -> None:
     """bot 被移出這個群組：刪掉記在這個群組底下的所有人。"""
-    with connection.connection() as conn:
-        with conn.cursor() as cur:
-            _prune(cur)
-            cur.execute("DELETE FROM group_speakers WHERE group_id = %s RETURNING line_user_id",
-                        (group_id,))
-            gone = [row[0] for row in cur.fetchall()]
-    _forget_in_memory(gone)
+    _delete(lambda uid, gid: gid == group_id,
+            "DELETE FROM group_speakers WHERE group_id = %s", (group_id,))
 
 
 def pending() -> list[tuple[str | None, str, str, datetime]]:

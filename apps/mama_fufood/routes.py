@@ -9,22 +9,18 @@ from __future__ import annotations
 
 import base64
 import binascii
-import gzip
 import json
 import logging
 import re
-import threading
-import traceback
-from pathlib import Path
 
 from flask import Blueprint, jsonify, request
 from psycopg.types.json import Jsonb
 
-from shared import feedback_logs, google_auth, payload, timeutil
-from shared.quota import DailyCounter
-from shared.textutil import graphemes, too_deep
+from shared import feedback_logs, google_auth, old_export, payload, timeutil
+from shared.quota import DailyCounter, DailyIds
+from shared.textutil import longer_than, too_deep
 
-from . import cache, config, db, export_formats, latest_release
+from . import cache, config, db, latest_release
 from . import feedback as feedback_db
 from . import textutil
 from .auth import passes, rejections, secret
@@ -42,23 +38,24 @@ ATTACHMENT_MAX_COMPRESSED = 1024 * 1024
 ATTACHMENT_MAX_DECOMPRESSED = 4 * 1024 * 1024
 SNAPSHOT_MAX_BYTES = 64 * 1024
 DESCRIPTION_MAX_CHARS = 1000
-# 舊格式轉換:只送 data.json(不含照片),App 先用 gzip 壓縮。最大的情況
-# (8 個寶寶、每天 10 筆、兩年半)約 25 MB,一般使用約 1 MB。
-CONVERT_MAX_COMPRESSED = 8 * 1024 * 1024
-CONVERT_MAX_DECOMPRESSED = 32 * 1024 * 1024
+# 一則意見回饋的逗號與開頭括號最多幾個(shared.payload 的 max_items)。快照與各段文字在自己的上限之內
+# 最多約 67,000 個,所以它們收得下的,這裡都不會擋。
+FEEDBACK_MAX_ITEMS = 70_000
 
 check_quota = DailyCounter(lambda: config.get().daily_check_limit)
-convert_quota = DailyCounter(lambda: config.get().convert_daily_limit)
-# 意見回饋每次都要查資料庫(每日 3 則、重複編號),而任何一個真的 Google 帳號都能送;
-# 先在記憶體限制「嘗試次數」,超過就不碰資料庫(有效的 Google 帳號一直重試,也不會一直叫醒資料庫)。
-# App 每天最多送 3 則新的 + 重送待送清單 5 次,20 次綽綽有餘。
+converter = old_export.Converter("apps.mama_fufood.export_formats", lambda: config.get().convert_daily_limit)
+# 任何一個真的 Google 帳號都能送意見回饋,而檢查一則要花伺服器的資源:讀內容之前就先在記憶體限制
+# 「嘗試次數」。App 每天最多送 3 則新的 + 重送待送清單 5 次,20 次綽綽有餘。
 FEEDBACK_ATTEMPTS_PER_DAY = 20
 feedback_attempts = DailyCounter(lambda: FEEDBACK_ATTEMPTS_PER_DAY)
+# 所有帳號合計,一天最多為了意見回饋連幾次資料庫。每次都可能讓資料庫醒著 5 分鐘,而免費的資料庫每月
+# 只有 100 小時的運算額度:這個次數用不完它。
+FEEDBACK_LOOKUPS_PER_DAY = 100
+feedback_lookups = DailyCounter(lambda: FEEDBACK_LOOKUPS_PER_DAY)  # 所有人共用一個鍵
+feedback_accepted = DailyIds()  # 帳號 → 今天收下的意見回饋編號
 # 登出所有裝置要寫資料庫;真的帳號每次都要重新登入才能再按,這裡再限制每天的次數(在記憶體,寫入之前)。
-REVOKE_ATTEMPTS_PER_DAY = 10
+REVOKE_ATTEMPTS_PER_DAY = 3
 revoke_attempts = DailyCounter(lambda: REVOKE_ATTEMPTS_PER_DAY)
-# 轉換要把整份紀錄放進記憶體;Render 免費方案只有 512 MB,同時只做一份。
-_convert_slot = threading.BoundedSemaphore(1)
 
 PLATFORMS = ("android", "ios")
 
@@ -241,7 +238,7 @@ def _parse_feedback(body) -> dict:
     description = body.get("description")
     if not isinstance(description, str) or not description.strip():
         raise payload.PayloadError("請填寫描述")
-    if graphemes(description) > DESCRIPTION_MAX_CHARS:
+    if longer_than(description, DESCRIPTION_MAX_CHARS):
         raise payload.PayloadError(f"描述最多 {DESCRIPTION_MAX_CHARS} 字")
     install_id = body.get("install_id")
     if not isinstance(install_id, str) or not _UUID4.fullmatch(install_id):
@@ -288,13 +285,18 @@ def _parse_feedback(body) -> dict:
 def submit_feedback():
     """收一則意見回饋。重送同一個編號回 200 duplicate,不重複扣額度。
 
-    ★ 先驗證登入憑證,才讀內容(最多約 1.6 MB):沒有有效憑證的請求不讀、不解析那一大包。
+    ★ 順序是:登入憑證、當天的嘗試次數,然後才讀內容(最多約 1.6 MB)。沒有有效憑證的請求不讀、不解析
+      那一大包;讀內容、算字數、解壓都花資源,所以任何一項檢查沒通過的也要算一次,每個帳號才有上限。
     """
     claims, err = _identify()
     if err:
         return err
+    sub = claims["sub"]
+    if not feedback_attempts.try_take(sub):
+        rejections.note("意見回饋嘗試過多")
+        return _error(429, "daily_limit", "今天的意見回饋已達上限，明天會自動恢復")
     try:
-        body = payload.read_json(request, FEEDBACK_MAX_BODY)
+        body = payload.read_json(request, FEEDBACK_MAX_BODY, max_items=FEEDBACK_MAX_ITEMS)
     except payload.PayloadError as exc:
         rejections.note("內容不合")
         return _error(exc.status, exc.code, str(exc))
@@ -303,14 +305,19 @@ def submit_feedback():
     except payload.PayloadError as exc:
         return _error(exc.status, exc.code, str(exc))
 
-    # 先扣嘗試次數,再解壓、解析記錄檔:解析是最花資源的部分,沒通過檢查的也要算一次,每個帳號才有上限。
-    if not feedback_attempts.try_take(claims["sub"]):
-        rejections.note("意見回饋嘗試過多")
+    # 今天收過什麼,記憶體裡就有,不用問資料庫。重啟之後是空的,下面照樣查資料庫,答案一樣。
+    if feedback_accepted.has(sub, row["id"]):
+        return jsonify({"id": row["id"], "status": "duplicate"}), 200
+    if feedback_accepted.count(sub) >= config.get().feedback_daily_limit:
         return _error(429, "daily_limit", "今天的意見回饋已達上限，明天會自動恢復")
     try:
         feedback_logs.check_attachment(row["attachment"], ATTACHMENT_MAX_DECOMPRESSED)
     except payload.PayloadError as exc:
         return _error(exc.status, exc.code, str(exc))
+    # 回 503,不是 429:App 會留著這一則,晚點再送。
+    if not feedback_lookups.try_take("all"):
+        rejections.note("意見回饋合計過多")
+        return _error(503, "busy", "暫時無法收意見回饋，請稍後再試")
     email = claims["email"]
     dropped = False
     with db.connection() as conn:
@@ -325,8 +332,10 @@ def submit_feedback():
             if feedback_db.count_today(cur, email) >= config.get().feedback_daily_limit:
                 return _error(429, "daily_limit", "今天的意見回饋已達上限，明天會自動恢復")
             feedback_db.purge_old(cur)
+            if feedback_db.full(cur):
+                return _error(503, "busy", "暫時無法收意見回饋，請稍後再試")
             if row["attachment"] is not None and feedback_db.over_limit(cur):
-                # 資料表滿了:照樣收下意見回饋,只是不收記錄檔(後台會顯示警告)。
+                # 超過記錄檔的上限:照樣收下意見回饋,只是不收記錄檔(後台會顯示警告)。
                 row["attachment"] = None
                 row["snapshot"] = {**row["snapshot"], "attachment_dropped": True}
                 dropped = True
@@ -335,76 +344,20 @@ def submit_feedback():
             row["snapshot"] = Jsonb(row["snapshot"])
             if not feedback_db.insert(cur, row):
                 return jsonify({"id": row["id"], "status": "duplicate"}), 200
+    feedback_accepted.add(sub, row["id"])
     return jsonify({"id": row["id"], "status": "received", "attachment_dropped": dropped}), 201
 
 
 # ── 舊格式轉換 ────────────────────────────────────────────────
-
-def _gzip_json(data: dict, status: int = 200):
-    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    if "gzip" in request.headers.get("Accept-Encoding", "").lower():
-        response = jsonify()  # 先拿一個 Response,再換成壓縮過的內容
-        response.set_data(gzip.compress(raw, compresslevel=6))
-        response.headers["Content-Encoding"] = "gzip"
-    else:
-        response = jsonify()
-        response.set_data(raw)
-    response.status_code = status
-    response.headers["Content-Type"] = "application/json; charset=utf-8"
-    return response
-
 
 @bp.post("/api/v1/convert")
 def convert():
     """把舊格式的 data.json 逐版轉到最新格式(匯入舊的匯出檔時用)。
 
     ★ 無狀態:轉換前後都不保存、不記錄內容(「寶寶資料不上伺服器」的唯一例外,條款與隱私權政策都有寫)。
-      這支函式不寫任何包含內容的日誌;出錯時只回錯誤代碼。
-    ★ 先驗證登入憑證,才讀那一大包內容。
+    ★ 先驗證登入憑證;讀內容之前就先扣今天的次數,轉不成也算(shared.old_export)。
     """
     claims, err = _identify()
     if err:
         return err
-    # ★ 先把內容讀完(最多 8 MiB)再搶名額:讀內容要等手機慢慢上傳,不能拿著唯一的名額等網路。
-    #   名額只給解壓、檢查與轉換這段純計算。
-    try:
-        raw = payload.read_raw(request, CONVERT_MAX_COMPRESSED)
-    except payload.PayloadError as exc:
-        return _error(exc.status, exc.code, str(exc))
-    gzipped = payload.is_gzipped(request)
-    if not _convert_slot.acquire(timeout=30):
-        return _error(503, "busy", "轉換服務忙碌中，請稍後再試")
-    try:
-        try:
-            data = payload.decode_json(raw, gzipped, CONVERT_MAX_DECOMPRESSED)
-        except payload.PayloadError as exc:
-            return _error(exc.status, exc.code, str(exc))
-        version = data.get("format_version") if isinstance(data, dict) else None
-        if isinstance(version, bool) or not isinstance(version, int):
-            return _error(400, "bad_request", "內容格式不對")
-        if version == export_formats.CURRENT:
-            return _error(409, "already_current", "這個檔案已經是最新格式，不需要轉換")
-        if version not in export_formats.DEFINITIONS or version > export_formats.CURRENT:
-            return _error(400, "unsupported_format", "不支援這個格式版本")
-        # 落單的代理字元轉不成 UTF-8,轉換結果會寫不出去:扣次數之前先擋下。
-        if textutil.contains(data, textutil.UNENCODABLE):
-            return _error(422, "invalid_file", "檔案內容不符合格式", errors=["檔案裡有無法處理的字元"])
-        errors = export_formats.validate(data, version)
-        if errors:
-            return _error(422, "invalid_file", "檔案內容不符合格式", errors=errors[:20])
-        if not convert_quota.try_take(claims["sub"]):
-            return _error(429, "daily_limit", "今天的轉換次數已經用完，明天會自動恢復")
-        try:
-            converted, missing = export_formats.convert(data)
-            if not missing and export_formats.validate(converted):
-                raise ValueError("轉換結果沒有通過檢查")
-        except Exception as exc:  # noqa: BLE001 - 轉換程式的錯:把額度還回去
-            # 只記例外的型別與發生的位置:例外的訊息可能引用到紀錄內容,不能記。
-            where = traceback.extract_tb(exc.__traceback__)[-1]
-            log.error("format conversion failed from v%s: %s at %s:%s",
-                      version, type(exc).__name__, Path(where.filename).name, where.lineno)
-            convert_quota.give_back(claims["sub"])
-            return _error(500, "convert_failed", "轉換失敗，請把這個問題回報給我們")
-        return _gzip_json({"format_version": export_formats.CURRENT, "data": converted, "missing": missing})
-    finally:
-        _convert_slot.release()
+    return converter.answer(request, claims["sub"])

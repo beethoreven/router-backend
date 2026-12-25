@@ -2,14 +2,13 @@
 
 - One definition per format version (`v{N}.json`), shipped with this code. The format version is
   counted apart from the app version (`min_app_version` in each file says which app wrote it first).
-- Old files are converted **one version at a time** (1→2→3): each format change adds one function
-  "previous version → this version" to CONVERTERS, and nothing else changes.
+- Old files are converted **one version at a time** (1→2→3) by the functions in CONVERTERS.
 - Each version keeps a sample (`samples/v{N}.json`); the tests take every sample all the way to the
   latest version and check it there (tests/all_mo_diary/test_formats.py).
 
-Raising the format version means, together: the app's `ExportService.formatVersion` and what its
-export writes, a new `v{N}.json`, a converter "N-1 → N" in CONVERTERS, and a new `samples/v{N}.json`
-(the app's test fixture is the same file).
+★ Version 3 is the last one here. Apps from 2.7.0 on convert on the phone; only apps up to 2.6.0 ask for
+  /api/v1/convert, and they know no format past 3. A new format is added in the app alone. Once those apps are
+  no longer in use, the endpoint and this package can go.
 """
 
 from __future__ import annotations
@@ -21,7 +20,7 @@ from datetime import date
 from pathlib import Path
 from typing import Callable
 
-from shared.textutil import graphemes
+from shared.textutil import graphemes, longer_than
 
 _DIR = Path(__file__).resolve().parent
 
@@ -61,6 +60,12 @@ _DAY = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 # The years the app offers (Limits.yearMin / yearMax).
 _YEAR_MIN, _YEAR_MAX = 2020, 2080
 _MAX_ERRORS = 50
+# A name the format doesn't know can be as long as the file.
+_MAX_NAME = 40
+
+
+class _EnoughErrors(Exception):
+    """The list is full: the rest of the file isn't looked at."""
 
 
 class _Checker:
@@ -69,8 +74,9 @@ class _Checker:
         self.seen: dict[str, set] = {}
 
     def fail(self, path: str, message: str) -> None:
-        if len(self.errors) < _MAX_ERRORS:
-            self.errors.append(f"{path or '（最上層）'}：{message}")
+        self.errors.append(f"{path or '（最上層）'}：{message}")
+        if len(self.errors) >= _MAX_ERRORS:
+            raise _EnoughErrors
 
     def check(self, spec: dict, value, path: str, key: str) -> None:
         if value is None:
@@ -92,7 +98,7 @@ class _Checker:
         fields = spec["fields"]
         for name in value:
             if name not in fields:
-                self.fail(f"{path}.{name}".lstrip("."), "不認得的欄位")
+                self.fail(f"{path}.{name[:_MAX_NAME]}".lstrip("."), "不認得的欄位")
         for name, sub in fields.items():
             sub_path = f"{path}.{name}".lstrip(".")
             if name not in value:
@@ -129,11 +135,10 @@ class _Checker:
         if not isinstance(value, str):
             self.fail(path, "必須是字串")
             return
-        n = graphemes(value)
-        if n < spec.get("min_chars", 0):
-            self.fail(path, f"至少 {spec['min_chars']} 個字")
-        if n > spec["max_chars"]:
+        if longer_than(value, spec["max_chars"]):
             self.fail(path, f"最多 {spec['max_chars']} 個字")
+        elif spec.get("min_chars") and graphemes(value) < spec["min_chars"]:
+            self.fail(path, f"至少 {spec['min_chars']} 個字")
 
     def _enum(self, spec, value, path):
         if value not in spec["values"]:
@@ -163,7 +168,7 @@ class _Checker:
             return
         try:
             ops = json.loads(value)
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: nested too deep to read
             self.fail(path, "內文不是正確的格式")
             return
         if not isinstance(ops, list) or not all(isinstance(op, dict) and "insert" in op for op in ops):
@@ -181,7 +186,10 @@ def validate(data: dict, version: int | None = None) -> list[str]:
     if version not in DEFINITIONS:
         return [f"沒有第 {version} 版的格式定義"]
     checker = _Checker()
-    checker.check(DEFINITIONS[version]["root"], data, "", "")
+    try:
+        checker.check(DEFINITIONS[version]["root"], data, "", "")
+    except _EnoughErrors:
+        pass
     return checker.errors
 
 

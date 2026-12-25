@@ -464,7 +464,7 @@ def test_admin_feedback_management(client):
     client.post(FEEDBACK, json=_feedback(fid, kind="problem", attachment=log), headers=pass_for())
     admin = admin_headers(client)
     listing = client.get(f"{ADMIN}/feedback", headers=admin).get_json()
-    assert listing["total"] == 1 and listing["items"][0]["email"] == "me@example.com"
+    assert listing["total"] == 1 and "email" not in listing["items"][0]
     item = client.get(f"{ADMIN}/feedback/{fid}", headers=admin).get_json()
     assert item["logs"]["logs"] == [{"t": "2026-11-11T12:00:00", "lv": "info", "c": "auth.signed_in"}]
     assert client.patch(f"{ADMIN}/feedback/{fid}", json={"status": "done"}, headers=admin).status_code == 200

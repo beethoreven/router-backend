@@ -34,6 +34,10 @@ The gate (`admin.require_admin`) checks two things separately: the session is va
 admin *now*. The second isn't stored in the session; it is re-checked with a short cache, so removing an
 admin takes effect within `cache_ttl` seconds (at once when done in the console, which calls forget_all).
 
+Signing in: anyone with a Google account can try, so a login route asks `admin.may_sign_in(email)` first. It
+answers from a copy of the list in memory, and a no costs no database connection. A yes is still checked
+against the table (`admin.admins.is_admin`) before a session is made.
+
 ★ The console's own lock is cosmetic; this is the gate. Every admin route must carry require_admin.
 ★ Each app has its own AdminAuth, so its cache can only answer for its own tokens.
 """
@@ -64,6 +68,10 @@ _EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 NO_TOKEN = ({"error": "未提供登入憑證", "code": "no_token"}, 401)
 BAD_TOKEN = ({"error": "登入憑證無效或已過期", "code": "bad_token"}, 401)
 FORBIDDEN = ({"error": "這個帳號沒有權限", "code": "forbidden"}, 403)
+
+# How long may_sign_in goes by its copy of the admin list. Changes made in the console drop the copy at once;
+# this is for a row added to the table by hand.
+LIST_MAX_AGE_SECONDS = 24 * 60 * 60
 
 
 def normalize_email(email: object) -> str | None:
@@ -240,9 +248,29 @@ class AdminAuth:
         self.admins = AdminList(first_admin=first_admin, table=admins_table)
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[float, str]] = {}
+        # (good until, emails), and how often it was dropped: a copy read before a change isn't kept after it.
+        self._listed: tuple[float, frozenset[str]] | None = None
+        self._drops = 0
 
     def enabled(self) -> bool:
         return self.sessions.enabled()
+
+    # ── who may try to sign in ──
+
+    def may_sign_in(self, email: str) -> bool:
+        """Whether `email` is on the admin list, going by a copy in memory (read when there is none, or an old
+        one). For login routes, before they touch the database."""
+        now = time.monotonic()
+        with self._lock:
+            listed, drops = self._listed, self._drops
+        if listed is None or listed[0] <= now:
+            with self._database.connection() as conn:
+                with conn.cursor() as cur:
+                    listed = (now + LIST_MAX_AGE_SECONDS, frozenset(a["email"] for a in self.admins.list_all(cur)))
+            with self._lock:
+                if drops == self._drops:
+                    self._listed = listed
+        return email in listed[1]
 
     # ── the short "is still an admin" cache ──
 
@@ -252,8 +280,11 @@ class AdminAuth:
                 self._cache.pop(token, None)
 
     def forget_all(self) -> None:
+        """Drops every remembered session and the copy of the admin list."""
         with self._lock:
             self._cache.clear()
+            self._listed = None
+            self._drops += 1
 
     def _peek(self, token: str) -> str | None:
         now = time.monotonic()
