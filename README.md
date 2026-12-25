@@ -70,6 +70,7 @@ API 每個 App 不同，留在各自的 App；跟 API 沒有直接關係的安�
 | `snapshot_cache` | 公用資料的記憶體副本，熱路徑不碰資料庫 |
 | `flask_app` | `new_app`：統一的 JSON 錯誤、大小上限；`allow_cors`：只收精確的來源 |
 | `feedback_logs` | 意見回饋附的記錄檔：形狀與巢狀深度檢查、整個行程同時只解析一份、後台讀到壞的舊資料改顯示純文字 |
+| `old_export` | 把舊版匯出檔轉成最新格式：另開一個有記憶體與時間上限的行程來做，不保存內容；每個帳號一天幾份、同時幾份、一天的回應總量都有上限 |
 | `timeutil`、`textutil` | 現在時間、台北的「今天」、版本戳記；字素計數（時間只隨長度成長）、JSON 巢狀深度 |
 
 只有一個 App 用到的東西留在那個 App，就算跟安全有關也一樣（例如 LINE webhook 簽章）；等第二個 App 也要用，才搬進 `shared/`。`shared/` 的改動會同時影響每個 App。
@@ -271,6 +272,7 @@ APIs differ per app and stay in each app; security mechanisms and infrastructure
 | `snapshot_cache` | In-memory copy of public data so hot paths skip the database |
 | `flask_app` | `new_app`: uniform JSON errors and size limit; `allow_cors`: exact origins only |
 | `feedback_logs` | The log bundle attached to feedback: shape and nesting checks, one parsed at a time in the whole process, broken old reports shown as text in the admin console |
+| `old_export` | Converts an old export file to the latest format in a process of its own with limits on memory and time, keeping nothing; files per account and day, files at once and a day's answers are limited |
 | `timeutil`, `textutil` | Current time, Taipei's "today", version stamps; grapheme counting (time grows only with length), JSON nesting depth |
 
 Code only one app needs stays in that app, even when it is security-related (for example LINE webhook signatures); it moves into `shared/` once a second app needs it. A change in `shared/` affects every app at once.

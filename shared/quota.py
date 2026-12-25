@@ -101,3 +101,33 @@ class DailyIds:
         with self._lock:
             self._day = None
             self._ids = {}
+
+
+class DailySum:
+    """所有帳號今天合計用了多少(例如送出去的位元組),只放在記憶體。台北時間午夜歸零。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._day: date | None = None
+        self._total = 0
+
+    def _roll(self) -> None:
+        today = timeutil.taipei_today()
+        if self._day != today:
+            self._day = today
+            self._total = 0
+
+    def add(self, amount: int) -> None:
+        with self._lock:
+            self._roll()
+            self._total += amount
+
+    def total(self) -> int:
+        with self._lock:
+            self._roll()
+            return self._total
+
+    def clear(self) -> None:
+        with self._lock:
+            self._day = None
+            self._total = 0
