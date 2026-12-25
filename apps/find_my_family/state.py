@@ -62,7 +62,7 @@ class FamilyState:
         with db.connection() as conn:
             with conn.cursor() as cur:
                 users = db.all_users(cur)
-                rows = db.recent_points(cur, since)
+                rows = db.recent_points(cur, since, cfg.max_stored_points)
                 app_versions = versions.all_rows(cur)
         points: dict[int, list[dict]] = {}
         for user_id, lat, lng, acc, recorded_at, source in rows:
@@ -135,6 +135,11 @@ class FamilyState:
         with self._lock:
             user_id = self._by_sub.get(sub)
             return self.members.get(user_id) if user_id is not None else None
+
+    def knows_email(self, email: str) -> bool:
+        """這個 email 在不在名單上(包含已移出的)。"""
+        with self._lock:
+            return any(m["email"] == email for m in self.members.values())
 
     def active_members(self) -> list[dict]:
         with self._lock:

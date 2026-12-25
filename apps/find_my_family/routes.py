@@ -3,7 +3,7 @@
 全部都在 /api/v1 底下,與平台無關:Android、之後的 iOS 與網頁用同一套。時間一律是 Unix 毫秒
 (`*_ms`),座標是 WGS84 的十進位經緯度。
 
-登入時用 Google ID Token 換一張通行證(auth.app_pass),之後每一支都帶通行證
+登入時用 Google ID Token 換一張通行證(auth.passes),之後每一支都帶通行證
 (Authorization: Bearer ...)。沒帶或無效的請求直接拒絕:不碰資料庫。
 連不上 Google 時回 503(shared.flask_app),App 保持登入、晚點再試。
 
@@ -21,7 +21,7 @@ from shared import google_auth, payload, timeutil
 from shared.quota import DailyCounter
 
 from . import config, db, geo, versions
-from .auth import app_pass, error, is_admin, member_required, rejections, secret
+from .auth import error, is_admin, member_required, passes, rejections, secret
 from .state import family
 
 bp = Blueprint("find_my_family", __name__)
@@ -36,7 +36,14 @@ MAX_ACCURACY_M = 5000
 SPEED_CHECK_WINDOW = timedelta(minutes=10)
 DEFAULT_COLOR = "#e4572e"
 
+# 登出所有裝置要寫資料庫;正常使用每按一次就得重新登入一次,一天不會按很多次。
+REVOKE_ATTEMPTS_PER_DAY = 10
+
 login_attempts = DailyCounter(lambda: config.get().login_attempts_per_day)
+# 不在名單上的帳號共用一個計數(UNKNOWN)。
+unknown_logins = DailyCounter(lambda: config.get().unknown_logins_per_day)
+UNKNOWN = "unknown"
+revoke_attempts = DailyCounter(lambda: REVOKE_ATTEMPTS_PER_DAY)
 
 
 def ms(dt: datetime | None) -> int | None:
@@ -58,12 +65,19 @@ def public_member(m: dict) -> dict:
 
 # ── 登入:Google ID Token 換通行證 ──────────────────────────────
 
+def _not_member():
+    return error(403, "not_member", "這個帳號不在家人名單上,請管理員把你加進來")
+
+
 @bp.post("/api/v1/session")
 def session():
     """App 或網頁登入時呼叫一次。驗證 Google ID Token,是名單上的家人才發通行證。
 
     第一次登入時把 Google 帳號編號綁到這個 email 上,之後只認這個編號:email 換了主人,
     新主人也登不進來。登入結果記在 login_attempts(只記時間、email 與結果,不記 IP)。
+
+    不在名單上的帳號:全部加起來每天只有前 unknown_logins_per_day 次會查資料庫、留下紀錄,之後看記憶體裡的
+    名單就直接拒絕,陌生人不能一直叫醒資料庫。
     """
     if not secret():
         return error(503, "not_configured", "後端還沒設定 SESSION_SECRET")
@@ -78,6 +92,19 @@ def session():
         return error(429, "too_many_requests", "今天嘗試登入太多次,請明天再試")
 
     first_admin = config.get().first_admin_email
+    # 名單還沒載入(剛啟動)時沒辦法先判斷,照常往下查資料庫。
+    if family.ensure_loaded() and email != first_admin and not family.knows_email(email):
+        if not unknown_logins.try_take(UNKNOWN):
+            rejections.note("不在名單")
+            return _not_member()
+
+    # 登出所有裝置之前拿到的 Google 憑證(別的手機可能還留著,一小時內有效)不能再換通行證。
+    # 先發再查名單:查的時候剛好被移出的話,這張通行證也在那次撤銷的範圍裡。不是家人就不會送出去。
+    issued = passes.issue(sub, email, google_iat=claims.get("iat"))
+    if issued is None:
+        rejections.note("登出所有裝置之前的憑證")
+        return error(401, "signed_out_everywhere", "這個帳號已登出所有裝置,請重新登入")
+
     with db.connection() as conn:
         with conn.cursor() as cur:
             member = db.user_by_email(cur, email)
@@ -105,16 +132,31 @@ def session():
             db.record_login(cur, email, result)
 
     if result == "not_member":
-        return error(403, "not_member", "這個帳號不在家人名單上,請管理員把你加進來")
+        return _not_member()
     if result == "removed":
         return error(403, "removed", "這個帳號已經被移出家人名單")
     if result == "account_mismatch":
         return error(403, "account_mismatch", "這個 email 已經綁定另一個 Google 帳號")
     family.reload()
     member = family.member_by_sub(sub)
-    token, exp = app_pass.issue(secret(), sub, email)
+    token, exp = issued
     return jsonify({"token": token, "expires_at_ms": exp * 1000,
                     "member": {**public_member(member), "email": member["email"], "is_admin": is_admin(member)}})
+
+
+@bp.post("/api/v1/session/revoke-all")
+@member_required()
+def revoke_all():
+    """登出自己的所有裝置:到現在為止發給這個帳號的通行證全部失效,包含送出這個請求的這一張。
+
+    他的手機收到 401 會登出並停止回報位置,重新登入後才恢復。
+    """
+    sub = g.claims["sub"]
+    if not revoke_attempts.try_take(sub):
+        rejections.note("登出所有裝置太頻繁")
+        return error(429, "too_many_requests", "今天的操作次數已達上限,請明天再試")
+    passes.revoke(sub)
+    return jsonify({"ok": True})
 
 
 @bp.get("/api/v1/me")
@@ -133,8 +175,11 @@ def me():
         app_status = versions.status(family.app_versions, platform, app_version)
         if app_status is not None:
             body["app"] = app_status
-    if g.renew:
-        token, exp = app_pass.issue(secret(), m["google_sub"], m["email"])
+    if g.claims["renew"]:
+        renewed = passes.renew(g.claims)
+        if renewed is None:  # 處理這個請求的時候,這個帳號剛好登出了所有裝置
+            return error(401, "invalid_token", "登入憑證無效或已過期,請重新登入")
+        token, exp = renewed
         body["renewed"] = {"token": token, "expires_at_ms": exp * 1000}
     return jsonify(body)
 
@@ -183,6 +228,10 @@ def upload_locations():
     rejected(格式錯、時間錯、速度不合理、超過 24 小時)。
 
     同一個點重送不會重複(資料表的唯一鍵),所以 App 沒收到回應時可以放心再送一次。
+
+    每個人 trail_hours 小時內最多存 max_stored_points 個點:全部都放在記憶體,而且所有 App 共用一個行程。
+    超過就整批回 429,App 會把點留著,等舊的點過期之後再送。數的是記憶體裡的點,重啟後會從資料庫
+    載回來,所以重啟不會重新計算。
     """
     cfg = config.get()
     body = payload.read_json(request, LOCATIONS_MAX_BYTES)
@@ -226,6 +275,11 @@ def upload_locations():
         accepted.append(p)
         if previous is None or p["recorded_at"] > previous["recorded_at"]:
             previous = p
+
+    if accepted and len(family.points(m["id"])) + len(accepted) > cfg.max_stored_points:
+        family.seen(m["id"], source, now)
+        rejections.note("位置點太多")
+        return error(429, "stored_points_limit", "這段時間的位置點已達上限,請稍後再送")
 
     stored = []
     if accepted:

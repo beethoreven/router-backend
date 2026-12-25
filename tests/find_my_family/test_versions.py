@@ -2,9 +2,24 @@
 
 from __future__ import annotations
 
+import psycopg
 import pytest
 
 from apps.find_my_family import versions
+
+
+REPO = "beethoreven/find-my-family-app"
+RELEASES = f"https://github.com/{REPO}/releases"
+
+
+@pytest.fixture
+def app_repo(client, monkeypatch):
+    """設定 App 的 repo;不連 GitHub 查最新版本。"""
+    from apps.find_my_family import config
+
+    client.get("/ready")  # 先載入 app,設定才不會被蓋掉
+    monkeypatch.setattr(config, "_current", config.FindMyFamilyConfig(**{**config.get().__dict__, "app_repo": REPO}))
+    monkeypatch.setattr("apps.find_my_family.latest_release.current", lambda: None)
 
 
 def _me(client, headers, version="0.2.0", platform="android"):
@@ -36,13 +51,13 @@ def test_website_gets_no_app_block(client, mom):
     assert "app" not in _me(client, h, platform="windows")
 
 
-def test_force_update_and_reason(client, admin, mom):
+def test_force_update_and_reason(client, admin, mom, app_repo):
     _, h = mom
     assert _set(client, admin, min_version="0.3.0", force_reason="修正背景回報會停止的問題",
-                update_url="https://github.com/beethoreven/find-my-family-app/releases/latest").status_code == 200
+                update_url=f"{RELEASES}/tag/v0.3.0").status_code == 200
     app = _me(client, h, version="0.2.0")["app"]
     assert app["force"] is True and app["force_reason"] == "修正背景回報會停止的問題"
-    assert app["update_url"].startswith("https://github.com/")
+    assert app["update_url"] == f"{RELEASES}/tag/v0.3.0"
     assert _me(client, h, version="0.3.0")["app"]["force"] is False
     assert _me(client, h, version="0.10.0")["app"]["force"] is False, "比數字,不是比字串"
     # 只擋 App 的畫面,API 照常:被擋的人背景回報不受影響。
@@ -55,14 +70,43 @@ def test_force_is_per_platform(client, admin, mom):
     assert _me(client, h, platform="ios")["app"]["force"] is False
 
 
-def test_default_update_url_points_at_the_release_page(client, admin, mom, monkeypatch):
-    from apps.find_my_family import config
+def test_default_update_url_points_at_the_release_page(client, admin, mom, app_repo):
+    _, h = mom
+    assert _me(client, h)["app"]["update_url"] == f"{RELEASES}/latest"
+
+
+NOT_OUR_RELEASE = [
+    f"https://github.com/{REPO}/../../someone-else/repo/releases/latest",
+    f"https://github.com/{REPO}/%2e%2e/%2e%2e/someone-else/repo/releases/latest",
+    f"https://github.com/{REPO}/issues/1",
+    f"https://github.com.evil.example/{REPO}/releases/latest",
+    f"https://user:pass@github.com/{REPO}/releases/latest",
+    f"https://github.com@evil.example/{REPO}/releases/latest",
+    f"https://github.com:444/{REPO}/releases/latest",
+    f"http://github.com/{REPO}/releases/latest",
+    f"{RELEASES}/latest?x=1",
+    f"{RELEASES}/latest#x",
+    f"{RELEASES}/latest/",
+    f"{RELEASES}/latest\nx",
+    f"{RELEASES}/tag/v1.2",
+    f"{RELEASES}/download/v0.3.0/find-my-family-0.3.0.apk",
+]
+
+
+@pytest.mark.parametrize("url", NOT_OUR_RELEASE)
+def test_only_our_own_release_page_is_accepted(client, admin, app_repo, url):
+    resp = _set(client, admin, update_url=url)
+    assert resp.status_code == 400 and resp.get_json()["code"] == "bad_url"
+
+
+def test_a_bad_link_already_in_the_database_is_not_handed_to_the_app(client, admin, mom, app_repo, db):
+    from apps.find_my_family.state import family
 
     _, h = mom
-    monkeypatch.setattr(config, "_current", config.FindMyFamilyConfig(
-        **{**config.get().__dict__, "app_repo": "beethoreven/find-my-family-app"}))
-    monkeypatch.setattr("apps.find_my_family.latest_release.current", lambda: None)
-    assert _me(client, h)["app"]["update_url"] == "https://github.com/beethoreven/find-my-family-app/releases/latest"
+    with psycopg.connect(db) as conn:
+        conn.execute("UPDATE app_versions SET update_url = %s WHERE platform = 'android'", (NOT_OUR_RELEASE[0],))
+    family.reload()
+    assert _me(client, h)["app"]["update_url"] == f"{RELEASES}/latest"
 
 
 def test_latest_version_only_when_newer(client, mom, monkeypatch):

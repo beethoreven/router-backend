@@ -19,7 +19,7 @@ from . import config, latest_release
 PLATFORMS = ("android", "ios")
 _VERSION = re.compile(r"^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$")
 MAX_REASON = 300
-MAX_URL = 500
+_RELEASE_PATH = r"/releases/(?:latest|tag/v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS app_versions (
@@ -52,6 +52,21 @@ def default_update_url(platform: str) -> str:
     return f"https://github.com/{repo}/releases/latest" if platform == "android" and repo else ""
 
 
+def is_release_url(url: str) -> bool:
+    """是不是這個 App 自己的 GitHub Release 頁面(最新版,或某一版)。
+
+    ★ 整個網址逐字比對,不是比開頭:網址裡的 ..、百分號編碼、帳號密碼或參數,都可能讓瀏覽器實際打開
+      的頁面和看起來的不一樣,所以多一個字都不收。
+    """
+    repo = config.get().app_repo
+    return bool(repo) and re.fullmatch(re.escape(f"https://github.com/{repo}") + _RELEASE_PATH, url) is not None
+
+
+def update_url(row: dict, platform: str) -> str:
+    """給 App 的更新連結。資料庫裡的不是自己的 Release 頁面,就改用預設的。"""
+    return row["update_url"] if is_release_url(row["update_url"]) else default_update_url(platform)
+
+
 def status(rows: dict[str, dict], platform: str, app_version: str) -> dict | None:
     """這個平台、這個版本的 App 要不要更新。格式不對回 None(就當作沒問)。"""
     current = parse_version(app_version)
@@ -65,6 +80,6 @@ def status(rows: dict[str, dict], platform: str, app_version: str) -> dict | Non
         "min_version": row["min_version"],
         "force": current < minimum,
         "force_reason": row["force_reason"],
-        "update_url": row["update_url"] or default_update_url(platform),
+        "update_url": update_url(row, platform),
         "latest_version": latest if latest and parse_version(latest) and parse_version(latest) > current else None,
     }

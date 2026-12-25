@@ -49,10 +49,14 @@ class FindMyFamilyConfig:
     requests_per_minute: int = 120
     # 一次最多送幾個點(離線時累積的點一起補送)。
     max_points_per_upload: int = 500
+    # 每個人 trail_hours 小時內最多存幾個點。正常的手機最快 15 秒一個點,一天最多 5,760 個。
+    max_stored_points: int = 10_000
     # 兩點之間超過這個速度就當作定位錯誤,不收(約 1080 km/h,坐飛機也不會被擋)。
     max_speed_mps: int = 300
     # 同一個 Google 帳號一天最多嘗試登入幾次(不在名單上的人不能一直叫醒資料庫)。
     login_attempts_per_day: int = 20
+    # 不在名單上的帳號,全部加起來一天最多幾次會查資料庫並留下登入紀錄;之後直接拒絕。
+    unknown_logins_per_day: int = 20
     login_log_retention_days: int = 30
     audit_retention_days: int = 180
 
@@ -84,8 +88,10 @@ class FindMyFamilyConfig:
             stay_radius_m=s.int("STAY_RADIUS_M", d.stay_radius_m),
             requests_per_minute=s.int("REQUESTS_PER_MINUTE", d.requests_per_minute),
             max_points_per_upload=s.int("MAX_POINTS_PER_UPLOAD", d.max_points_per_upload),
+            max_stored_points=s.int("MAX_STORED_POINTS", d.max_stored_points),
             max_speed_mps=s.int("MAX_SPEED_MPS", d.max_speed_mps),
             login_attempts_per_day=s.int("LOGIN_ATTEMPTS_PER_DAY", d.login_attempts_per_day),
+            unknown_logins_per_day=s.int("UNKNOWN_LOGINS_PER_DAY", d.unknown_logins_per_day),
             login_log_retention_days=s.int("LOGIN_LOG_RETENTION_DAYS", d.login_log_retention_days),
             audit_retention_days=s.int("AUDIT_RETENTION_DAYS", d.audit_retention_days),
             app_repo=s.text("APP_REPO", d.app_repo),

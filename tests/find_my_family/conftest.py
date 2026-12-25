@@ -58,7 +58,9 @@ def _reset_memory():
     db.database.reset_for_tests()
     family.reset_for_tests()
     auth.limiter.clear()
-    routes.login_attempts.clear()
+    auth.passes.reset_for_tests()
+    for counter in (routes.login_attempts, routes.unknown_logins, routes.revoke_attempts):
+        counter.clear()
     latest_release.reset()
 
 
