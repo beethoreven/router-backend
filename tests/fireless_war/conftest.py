@@ -20,6 +20,9 @@ ENV = {
     "FIRELESS_WAR__DRIVE_FOLDER_ID": "folder-1",
     "FIRELESS_WAR__APPS_SCRIPT_URL": "https://script.example/exec",
     "FIRELESS_WAR__APPS_SCRIPT_SECRET": "script-secret",
+    "FIRELESS_WAR__DEMO_DRIVE_FOLDER_ID": "demo-folder",
+    "FIRELESS_WAR__DEMO_APPS_SCRIPT_URL": "https://script.example/demo/exec",
+    "FIRELESS_WAR__DEMO_APPS_SCRIPT_SECRET": "demo-script-secret",
     "FIRELESS_WAR__ALLOWED_ORIGINS": "https://beethoreven.github.io,http://localhost:8000",
 }
 

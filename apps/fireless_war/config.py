@@ -6,11 +6,15 @@
     FIRELESS_WAR__DRIVE_FOLDER_ID         Drive folder holding the session files
     FIRELESS_WAR__APPS_SCRIPT_URL         Apps Script web app (/exec) that copies the template
     FIRELESS_WAR__APPS_SCRIPT_SECRET      must equal the SECRET script property of the Apps Script project
-                                          (code: apps_script/Code.gs in the fireless-war repo)
+                                          (code: apps_script/session_files.gs in the fireless-war repo)
     FIRELESS_WAR__ALLOWED_ORIGINS         exact web origins, e.g. https://fireless-war.github.io
 
+    FIRELESS_WAR__DEMO_DRIVE_FOLDER_ID    the same three for the public demo, in its own Google account
+    FIRELESS_WAR__DEMO_APPS_SCRIPT_URL    (the same script, deployed there with its own properties)
+    FIRELESS_WAR__DEMO_APPS_SCRIPT_SECRET
+
 No defaults are written here: a missing required value makes every request answer 503 not_configured
-(see app.py) instead of quietly using a value baked into the code.
+(see app.py) instead of quietly using a value baked into the code. The demo's three only close the demo.
 """
 
 from __future__ import annotations
@@ -32,10 +36,20 @@ VALID_TYPES = ["Morning", "Report"]
 # Final has no Morning, only Report (the end-of-game result).
 DAYS_WITHOUT_MORNING = ["Final"]
 
-# Must match the names the Apps Script project gives new files (apps_script/Code.gs in the fireless-war
-# repo): find_record searches Drive for exactly these names.
+# Must match the FILENAME_PREFIX script property of each Apps Script project (apps_script/session_files.gs
+# in the fireless-war repo): find_record searches Drive for exactly these names.
 RECORD_FILENAME_PREFIX = "FirelessWar_"
 DEMO_RECORD_FILENAME_PREFIX = "FirelessWar_Demo_"
+
+
+@dataclass(frozen=True)
+class SessionFiles:
+    """Where one version keeps its session files, and the Apps Script that creates them."""
+
+    filename_prefix: str
+    folder_id: str = ""
+    script_url: str = field(default="", repr=False)
+    script_secret: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -43,9 +57,8 @@ class FirelessWarConfig:
     google_client_id: str = ""
     permitted_users: frozenset[str] = frozenset()
     service_account_info: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}), repr=False)
-    drive_folder_id: str = ""
-    apps_script_url: str = field(default="", repr=False)
-    apps_script_secret: str = field(default="", repr=False)
+    game: SessionFiles = SessionFiles(RECORD_FILENAME_PREFIX)
+    demo: SessionFiles = SessionFiles(DEMO_RECORD_FILENAME_PREFIX)
     allowed_origins: tuple[str, ...] = ()
 
     @classmethod
@@ -55,9 +68,10 @@ class FirelessWarConfig:
             permitted_users=frozenset(
                 e.strip().lower() for e in s.text("PERMITTED_USERS").split(",") if e.strip()),
             service_account_info=_service_account_info(s),
-            drive_folder_id=s.text("DRIVE_FOLDER_ID"),
-            apps_script_url=s.text("APPS_SCRIPT_URL"),
-            apps_script_secret=s.text("APPS_SCRIPT_SECRET"),
+            game=SessionFiles(RECORD_FILENAME_PREFIX, s.text("DRIVE_FOLDER_ID"),
+                              s.text("APPS_SCRIPT_URL"), s.text("APPS_SCRIPT_SECRET")),
+            demo=SessionFiles(DEMO_RECORD_FILENAME_PREFIX, s.text("DEMO_DRIVE_FOLDER_ID"),
+                              s.text("DEMO_APPS_SCRIPT_URL"), s.text("DEMO_APPS_SCRIPT_SECRET")),
             allowed_origins=s.origins(),
         )
 
@@ -66,12 +80,27 @@ class FirelessWarConfig:
         required = {
             "GOOGLE_CLIENT_ID": self.google_client_id,
             "SERVICE_ACCOUNT_JSON": self.service_account_info,
-            "DRIVE_FOLDER_ID": self.drive_folder_id,
-            "APPS_SCRIPT_URL": self.apps_script_url,
-            "APPS_SCRIPT_SECRET": self.apps_script_secret,
+            "DRIVE_FOLDER_ID": self.game.folder_id,
+            "APPS_SCRIPT_URL": self.game.script_url,
+            "APPS_SCRIPT_SECRET": self.game.script_secret,
             "ALLOWED_ORIGINS": self.allowed_origins,
         }
         return [f"{env_prefix('fireless-war')}{k}" for k, v in required.items() if not v]
+
+    def demo_missing(self) -> list[str]:
+        """Names of the demo's settings that aren't set, or repeat the game's own value.
+
+        ★ The demo is open to any Google account and makes each visitor an editor of a file. Pointed at the
+          game's folder or script, those files would sit among the real session files, so a repeated value
+          closes the demo just like a missing one.
+        """
+        pairs = {
+            "DEMO_DRIVE_FOLDER_ID": (self.demo.folder_id, self.game.folder_id),
+            "DEMO_APPS_SCRIPT_URL": (self.demo.script_url, self.game.script_url),
+            "DEMO_APPS_SCRIPT_SECRET": (self.demo.script_secret, self.game.script_secret),
+        }
+        return [f"{env_prefix('fireless-war')}{k}" + (" (same as the game's)" if value else "")
+                for k, (value, game_value) in pairs.items() if not value or value == game_value]
 
 
 def _service_account_info(s: AppSettings) -> Mapping[str, str]:

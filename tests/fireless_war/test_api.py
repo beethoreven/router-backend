@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
+import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 
-import limits.storage.memory
 import pytest
 
-from apps.fireless_war import google_access, routes
+from apps.fireless_war import google_access, rate_limits, routes
 from router.settings import ConfigError
 
 from .conftest import ENV, GM, STRANGER
@@ -22,7 +24,7 @@ PREFLIGHT = {"Origin": ENV["FIRELESS_WAR__ALLOWED_ORIGINS"].split(",")[0], "Acce
 def clock(monkeypatch):
     """Rate-limit time travel: clock.advance(seconds) moves the counters' clock forward."""
     now = [1_000_000.0]
-    monkeypatch.setattr(limits.storage.memory, "time", types.SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr(rate_limits, "time", types.SimpleNamespace(monotonic=lambda: now[0]))
     return types.SimpleNamespace(advance=lambda seconds: now.__setitem__(0, now[0] + seconds))
 
 
@@ -67,7 +69,7 @@ def test_empty_whitelist_authorizes_nobody(make_client):
 
 
 def test_demo_accepts_any_sign_in_and_answers_in_english(client, monkeypatch):
-    monkeypatch.setattr(google_access, "find_file_by_name", lambda name, folder: None)
+    monkeypatch.setattr(google_access, "find_file_by_name", lambda name, folder, mark: None)
     resp = client.get(f"{P}/demo-record?datetime=2026_07_01_18_30", headers=STRANGER)
     assert resp.status_code == 404 and resp.get_json()["error"].startswith("No demo session")
     resp = client.get(f"{P}/demo-record?datetime=2026_07_01_18_30", headers={"Authorization": "Bearer down"})
@@ -79,11 +81,61 @@ def test_demo_accepts_any_sign_in_and_answers_in_english(client, monkeypatch):
 
 def test_get_record_finds_the_file_by_name_in_the_configured_folder(client, monkeypatch):
     seen = []
-    monkeypatch.setattr(google_access, "find_file_by_name", lambda name, folder: seen.append((name, folder)) or "sid")
+    monkeypatch.setattr(google_access, "find_file_by_name",
+                        lambda name, folder, mark=None: seen.append((name, folder)) or "sid")
     resp = client.get(f"{P}/record?datetime=2026_07_01_18_30", headers=GM)
     assert resp.status_code == 200 and resp.get_json() == {"spreadsheet_id": "sid"}
     client.get(f"{P}/demo-record?datetime=2026_07_01_18_30", headers=GM)
-    assert seen == [("FirelessWar_2026_07_01_18_30", "folder-1"), ("FirelessWar_Demo_2026_07_01_18_30", "folder-1")]
+    assert seen == [("FirelessWar_2026_07_01_18_30", "folder-1"), ("FirelessWar_Demo_2026_07_01_18_30", "demo-folder")]
+
+
+class FakeGoogle:
+    """A Drive that answers the backend's own query, and the Apps Script web apps that put files in it."""
+
+    def __init__(self, monkeypatch):
+        self.files = []
+        self.folders = {"https://script.example/exec": ("folder-1", "FirelessWar_"),
+                        "https://script.example/demo/exec": ("demo-folder", "FirelessWar_Demo_")}
+        monkeypatch.setattr(google_access.service_account, "drive", lambda: self)
+        monkeypatch.setattr(google_access.requests, "post", self.post)
+
+    @staticmethod
+    def _reply(body):
+        return types.SimpleNamespace(raise_for_status=lambda: None, json=lambda: body)
+
+    def get(self, url, params, timeout):
+        name, folder = re.fullmatch(r"name = '(.*)' and '(.*)' in parents and trashed = false", params["q"]).groups()
+        return self._reply({"files": [f for f in self.files if (f["name"], f["folder"]) == (name, folder)]})
+
+    def post(self, url, json, timeout):
+        folder, prefix = self.folders[url]
+        self.files.append({"id": f"file-{len(self.files) + 1}", "name": prefix + json["datetime"], "folder": folder,
+                           "description": json.get("description")})
+        return self._reply({"statusCode": 200, "spreadsheet_id": self.files[-1]["id"]})
+
+
+def test_demo_visitors_who_pick_the_same_time_each_find_only_their_own_copy(client, monkeypatch):
+    google = FakeGoogle(monkeypatch)
+    url = f"{P}/demo-record?datetime=2026_07_01_18_30"
+    ann, ben = ({"Authorization": f"Bearer tok:{who}@example.com"} for who in ("ann", "ben"))
+    assert client.post(url, headers=ann).get_json() == {"spreadsheet_id": "file-1"}
+    assert client.get(url, headers=ann).get_json() == {"spreadsheet_id": "file-1"}
+    assert client.get(url, headers=ben).status_code == 404
+    client.post(url, headers=ben)
+    assert client.get(url, headers=ben).get_json() == {"spreadsheet_id": "file-2"}
+    # The description says who the copy is for, but knowing an address isn't enough to write a valid one.
+    assert "ann@example.com" in google.files[0]["description"]
+    google.files[1]["description"] = "Demo copy for ann@example.com"
+    google.files.reverse()
+    assert client.get(url, headers=ann).get_json() == {"spreadsheet_id": "file-1"}
+
+
+def test_a_demo_copy_renamed_like_a_real_session_is_never_found_by_a_gm(client, monkeypatch):
+    """A visitor edits their own copy, and an editor may rename a file."""
+    google = FakeGoogle(monkeypatch)
+    client.post(f"{P}/demo-record?datetime=2026_07_01_18_30", headers=STRANGER)
+    google.files[0]["name"] = "FirelessWar_2026_07_01_18_30"
+    assert client.get(f"{P}/record?datetime=2026_07_01_18_30", headers=GM).status_code == 404
 
 
 def test_get_record_not_found_and_bad_datetime(client, monkeypatch):
@@ -155,7 +207,9 @@ def test_create_record_sends_the_verified_email_and_returns_the_warning(client, 
     assert body == {"secret": "script-secret", "datetime": "2026_07_01_18_30", "editor_email": "gm@example.com"}
 
     demo = client.post(f"{P}/demo-record?datetime=2026_07_01_18_30", headers=STRANGER)
-    assert calls[1][1]["mode"] == "demo" and calls[1][1]["editor_email"] == "someone@example.com"
+    url, body, _ = calls[1]
+    assert url == "https://script.example/demo/exec" and body["secret"] == "demo-script-secret"
+    assert body["editor_email"] == "someone@example.com"
     # Apps Script's warning text is for GMs only.
     assert demo.status_code == 201 and demo.get_json() == {"spreadsheet_id": "new-sid"}
 
@@ -307,12 +361,71 @@ def test_round_limit_is_site_wide_and_rejected_sign_ins_dont_use_it(client, monk
     assert client.get(f"{P}/demo-round?day=1st&type=Morning&spreadsheet_id=s", headers=GM).status_code == 200
 
 
-def test_demo_record_limit_is_ten_an_hour_per_route(client, monkeypatch):
-    monkeypatch.setattr(google_access, "find_file_by_name", lambda name, folder: "sid")
+def test_one_account_cant_use_up_the_demo(client, monkeypatch, clock):
+    monkeypatch.setattr(google_access, "find_file_by_name", lambda name, folder, mark: "sid")
     url = f"{P}/demo-record?datetime=2026_07_01_18_30"
-    for _ in range(10):
-        assert client.get(url, headers=STRANGER).status_code == 200
-    assert client.get(url, headers=STRANGER).status_code == 429
+
+    def lookups(who, times):
+        return [client.get(url, headers={"Authorization": f"Bearer tok:{who}@example.com"}).status_code
+                for _ in range(times)]
+
+    assert lookups("a", 12) == [200] * 10 + [429] * 2
+    assert lookups("b", 10) == [200] * 10
+    assert lookups("c", 10) == [200] * 10
+    assert lookups("d", 1) == [429], "30 an hour for everyone together"
+    clock.advance(3600)
+    assert lookups("a", 1) == lookups("d", 1) == [200]
+
+
+def test_a_request_counts_while_it_is_still_being_answered(client, monkeypatch):
+    entered, release = threading.Semaphore(0), threading.Event()
+
+    def slow_copy(files, datetime_str, editor_email, *, description=None):
+        entered.release()
+        release.wait(5)
+        return "new-sid", None
+
+    monkeypatch.setattr(google_access, "create_via_apps_script", slow_copy)
+
+    def create():
+        return client.application.test_client().post(f"{P}/record?datetime=2026_07_01_18_30", headers=GM).status_code
+
+    with ThreadPoolExecutor(3) as pool:
+        running = [pool.submit(create) for _ in range(3)]
+        try:
+            assert all(entered.acquire(timeout=5) for _ in running)
+            assert create() == 429, "3 a minute, and three are already under way"
+        finally:
+            release.set()
+        assert [f.result() for f in running] == [201] * 3
+
+
+def test_the_demo_cant_hold_the_threads_real_games_need(client, monkeypatch):
+    entered, release = threading.Semaphore(0), threading.Event()
+
+    def lookup(name, folder, mark=None):
+        if mark is not None and not release.is_set():
+            entered.release()
+            release.wait(5)
+        return "sid"
+
+    monkeypatch.setattr(google_access, "find_file_by_name", lookup)
+
+    def demo(who):
+        return client.application.test_client().get(
+            f"{P}/demo-record?datetime=2026_07_01_18_30",
+            headers={"Authorization": f"Bearer tok:{who}@example.com"}).status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        waiting = [pool.submit(demo, who) for who in ("a", "b")]
+        try:
+            assert all(entered.acquire(timeout=5) for _ in waiting)
+            assert [demo("c") for _ in range(12)] == [429] * 12
+            assert client.get(f"{P}/record?datetime=2026_07_01_18_30", headers=GM).status_code == 200
+        finally:
+            release.set()
+        assert [f.result() for f in waiting] == [200] * 2
+    assert demo("c") == 200, "being refused for lack of room uses none of the account's own limit"
 
 
 def test_get_record_limit_is_site_wide_and_rejected_sign_ins_dont_use_it(client, monkeypatch, clock):
@@ -327,6 +440,11 @@ def test_get_record_limit_is_site_wide_and_rejected_sign_ins_dont_use_it(client,
     assert resp.status_code == 429 and resp.get_json()["code"] == "http_429"
     clock.advance(61)
     assert client.get(url, headers=GM).status_code == 200
+    # The window slides: a burst can't use the count left at the end of one minute plus all of the next.
+    clock.advance(55)
+    assert [client.get(url, headers=GM).status_code for _ in range(10)] == [200] * 9 + [429]
+    clock.advance(6)
+    assert [client.get(url, headers=GM).status_code for _ in range(2)] == [200, 429]
 
 
 def _apps_script_ok(monkeypatch):
@@ -362,7 +480,7 @@ def test_create_record_limit_is_three_a_minute_and_twenty_an_hour(client, monkey
     assert client.post(url, headers=GM).status_code == 201
 
 
-def test_auth_status_limit_is_per_sign_in(client, clock):
+def test_auth_status_limit_is_per_account(client, clock):
     a, b = {"Authorization": "Bearer tok:gm@example.com"}, {"Authorization": "Bearer tok:someone@example.com"}
     for _ in range(30):
         assert client.get(f"{P}/auth/status", headers={"Authorization": "Bearer junk"}).status_code == 401
@@ -371,7 +489,7 @@ def test_auth_status_limit_is_per_sign_in(client, clock):
         assert client.get(f"{P}/auth/status", headers=a).status_code == 200
     resp = client.get(f"{P}/auth/status", headers=a)
     assert resp.status_code == 429 and resp.get_json()["code"] == "http_429"
-    # Another sign-in (here a non-GM, as anyone can get through the demo) has its own counter...
+    # Another account (here a non-GM, as anyone can get through the demo) has its own counter...
     for _ in range(10):
         assert client.get(f"{P}/auth/status", headers=b).status_code == 200
     assert client.get(f"{P}/auth/status", headers=b).status_code == 429
@@ -411,6 +529,23 @@ def test_missing_settings_answer_503_and_ready_names_them(make_client):
 
 def test_ready_is_ok_when_everything_is_set(client):
     assert client.get(f"{P}/ready").get_json() == {"ok": True, "missing": []}
+
+
+@pytest.mark.parametrize("key,value", [
+    ("DEMO_DRIVE_FOLDER_ID", ""),
+    ("DEMO_DRIVE_FOLDER_ID", ENV["FIRELESS_WAR__DRIVE_FOLDER_ID"]),
+    ("DEMO_APPS_SCRIPT_URL", ENV["FIRELESS_WAR__APPS_SCRIPT_URL"]),
+    ("DEMO_APPS_SCRIPT_SECRET", ENV["FIRELESS_WAR__APPS_SCRIPT_SECRET"]),
+])
+def test_a_demo_without_settings_of_its_own_closes_and_the_game_stays_open(make_client, monkeypatch, key, value):
+    client = make_client({**ENV, f"FIRELESS_WAR__{key}": value})
+    FakeGoogle(monkeypatch)
+    for method, path in (("get", "/demo-record"), ("post", "/demo-record"), ("get", "/demo-round")):
+        resp = getattr(client, method)(f"{P}{path}?datetime=2026_07_01_18_30", headers=STRANGER)
+        assert resp.status_code == 503 and resp.get_json()["error"] == "The demo is not available right now"
+    assert client.post(f"{P}/record?datetime=2026_07_01_18_30", headers=GM).status_code == 201
+    ready = client.get(f"{P}/ready")
+    assert ready.status_code == 503 and f"FIRELESS_WAR__{key}" in ready.get_json()["missing"][0]
 
 
 @pytest.mark.parametrize("value", [
