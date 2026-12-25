@@ -2,14 +2,13 @@
 
 - One definition per format version (`v{N}.json`), shipped with this code. The format version is
   counted apart from the app version (`min_app_version` in each file says which app wrote it first).
-- Old files are converted **one version at a time** (1→2→3): each format change adds one function
-  "previous version → this version" to CONVERTERS, and nothing else changes.
+- Old files are converted **one version at a time** (1→2→3) by the functions in CONVERTERS.
 - Each version keeps a sample (`samples/v{N}.json`); the tests take every sample all the way to the
   latest version and check it there (tests/all_mo_diary/test_formats.py).
 
-Raising the format version means, together: the app's `ExportService.formatVersion` and what its
-export writes, a new `v{N}.json`, a converter "N-1 → N" in CONVERTERS, and a new `samples/v{N}.json`
-(the app's test fixture is the same file).
+★ Version 3 is the last one here. Apps from 2.7.0 on convert on the phone; only apps up to 2.6.0 ask for
+  /api/v1/convert, and they know no format past 3. A new format is added in the app alone. Once those apps are
+  no longer in use, the endpoint and this package can go.
 """
 
 from __future__ import annotations
