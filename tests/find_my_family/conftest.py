@@ -3,6 +3,8 @@
 - 要資料庫的測試用 `db` fixture(底下是 tests/conftest.py 的 empty_database:TEST_DATABASE_URL
   沒設就跳過)。**不要拿正式的資料庫來跑**:每次都會把整個 public schema 清空。
 - Google 的 ID token 驗證換成假的:`tok:<sub>:<email>` 這種字串會被當成驗證通過。
+- 測試不連 GitHub:查最新版本的請求一律得到「還沒有任何 Release」,結果才不會隨著發布新版改變。
+  要測「有新版本」的測試自己換掉 latest_release.current。
 - `client` 是整個服務(router)的測試用戶端,路徑自動加上 /find-my-family。
 """
 
@@ -23,8 +25,6 @@ ENV = {
     "FIND_MY_FAMILY__FIRST_ADMIN_EMAIL": FIRST_ADMIN,
     "FIND_MY_FAMILY__ALLOWED_ORIGINS": "http://localhost:8010",
     "FIND_MY_FAMILY__START_CACHE_LOADER": "0",
-    # 測試不連 GitHub;要測「有新版本」的測試自己換掉 latest_release.current。
-    "FIND_MY_FAMILY__APP_REPO": "",
 }
 
 
@@ -34,6 +34,13 @@ def fake_verify(token, client_id):
         return None
     _, sub, email = token.split(":", 2)
     return {"sub": sub, "email": email.lower()}
+
+
+class NoReleaseYet:
+    """GitHub 對還沒有任何 Release 的 repo 的回應:轉址到 Release 列表,不是某一版。"""
+
+    status_code = 302
+    headers = {"Location": "https://github.com/beethoreven/find-my-family-app/releases"}
 
 
 class PrefixedClient:
@@ -74,11 +81,13 @@ def env():
 
 @pytest.fixture
 def service(monkeypatch, env):
+    from apps.find_my_family import latest_release
     from router.dispatcher import Mount
     from router.root import build
     from shared import google_auth
 
     monkeypatch.setattr(google_auth, "verify", fake_verify)
+    monkeypatch.setattr(latest_release.requests, "head", lambda *args, **kwargs: NoReleaseYet())
     _reset_memory()
     yield build(mounts=(Mount("find-my-family", "apps.find_my_family.app:create_app"),), environ=env)
     _reset_memory()
