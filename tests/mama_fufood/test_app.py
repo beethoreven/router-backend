@@ -47,6 +47,7 @@ def test_ready_after_cache_loads(client, db):
     cache.public.reload()
     resp = client.get("/ready")
     assert resp.status_code == 200 and resp.get_json()["cache"]["loaded"] is True
+    assert resp.get_json()["old_exports"] == "ok"
     assert not re.search(r'"\w*(_at|last_ok)"\s*:', resp.get_data(as_text=True))  # no times in a public answer
 
 

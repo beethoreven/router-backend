@@ -178,6 +178,8 @@ uv pip compile requirements-dev.in --generate-hashes --python-version 3.15 --no-
    ```bash
    curl https://<服務網址>/health    # {"commit": "...", "ok": true}
    curl https://<服務網址>/ready     # 每個 App 都要是 loaded: true
+   curl https://<服務網址>/all-mo-diary/ready    # old_exports 要是 ok：舊版匯出檔在這裡轉得動
+   curl https://<服務網址>/mama-fufood/ready     # 同上
    ```
 
 ## Part C. 環境變數總覽
@@ -380,6 +382,8 @@ With hashes in the file, pip requires every package to match its hash; Render's 
    ```bash
    curl https://<service URL>/health    # {"commit": "...", "ok": true}
    curl https://<service URL>/ready     # every app should show loaded: true
+   curl https://<service URL>/all-mo-diary/ready    # old_exports should be ok: old export files convert here
+   curl https://<service URL>/mama-fufood/ready     # the same
    ```
 
 ## Part C. Environment variables

@@ -125,3 +125,17 @@ def test_the_answers_of_a_day_have_a_size_limit_together(send, monkeypatch):
 
 def test_a_file_that_unpacks_past_the_limit_is_refused(send, monkeypatch):
     assert send(b"[" + b"0," * (old_export_worker.MAX_DECOMPRESSED // 2) + b"0]").status_code == 413
+
+
+def test_the_check_converts_a_sample_once_per_start(monkeypatch):
+    converter = old_export.Converter("apps.all_mo_diary.export_formats", lambda: 5)
+    with old_export._converting:
+        assert converter.check() == "busy", "a real file comes first"
+    assert converter.check() == "ok"
+    monkeypatch.setattr(old_export, "run_in_child", lambda *_: pytest.fail("converted it again"))
+    assert converter.check() == "ok"
+
+
+def test_the_check_says_what_went_wrong(monkeypatch):
+    monkeypatch.setattr(old_export, "run_in_child", lambda *_: ({"status": 500, "failed": "code 1 (RuntimeError)"}, b""))
+    assert old_export.Converter("apps.mama_fufood.export_formats", lambda: 5).check() == "code 1 (RuntimeError)"

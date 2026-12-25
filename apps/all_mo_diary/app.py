@@ -53,12 +53,14 @@ def create_app(settings: AppSettings):
           it repeatedly could keep the database awake and use up its free hours. The first request
           after a start may answer 503: it is the one that starts the background load.
         ★ No times either (public_status drops them): a time tells an outsider when someone used the app.
+        ★ "old_exports" says whether an old export can be converted here ("ok"): a sample is, once per start.
         """
         status = cache.status()
         return jsonify({
             "ok": status["loaded"],
             "cache": public_status(status),
             "database_configured": bool(config.get().database_url),
+            "old_exports": routes.converter.check(),
         }), 200 if status["loaded"] else 503
 
     if cfg.start_cache_loader:

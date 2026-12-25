@@ -50,12 +50,14 @@ def create_app(settings: AppSettings):
         ★ 這支不需要登入,所以**不碰資料庫**:否則任何人一直打,就能讓 Neon 一直醒著、把免費額度
           用完。
         ★ 也不回任何時間(public_status 會拿掉):時間會讓外人知道什麼時候有人在用。
+        ★ old_exports 是「舊格式在這裡轉不轉得動」("ok"):每次啟動拿內建的樣本真的轉一次。
         """
         status = cache.status()
         return jsonify({
             "ok": status["loaded"],
             "cache": public_status(status),
             "database_configured": bool(config.get().database_url),
+            "old_exports": routes.converter.check(),
         }), 200 if status["loaded"] else 503
 
     if cfg.start_cache_loader:
