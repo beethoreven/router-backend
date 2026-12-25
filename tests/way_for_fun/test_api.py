@@ -133,7 +133,7 @@ def test_site_per_minute_limit_counts_every_ip(client, fake_google):
 
 
 def test_one_ip_is_limited_per_minute_then_blocked_without_affecting_others(client, fake_google):
-    from apps.way_for_fun import ip_limit
+    from shared import ip_limit
 
     body = {"input": "台北", "session_token": TOKEN}
     codes = [client.post("/api/geo/autocomplete", json=body, headers=_from("5.5.5.5")).status_code for _ in range(40)]

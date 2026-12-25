@@ -1,13 +1,15 @@
 """依來源 IP 的限流：每分鐘上限、每天的份額、屢犯的封鎖一陣子。另外提供全站共用的每分鐘計數。
 
-這個網站不登入，「是誰」只能用來源 IP 判斷。全站共用的每日上限（routes.py）保護的是 Google 的
-費用，但一個人就能把它用完，讓所有人整天都不能用。這裡讓每個 IP 只能用掉其中一部分，而且一分鐘內
-一直打的會被封鎖 10 分鐘。演算法照 boo-king-king-backend 的 ip_limit.py。
+還沒登入的請求，「是誰」只能用來源 IP 判斷（請求裡的裝置識別碼是對方自己填的，換一個就繞過了）。
+
+- router/ip_gate.py：每個 IP 每天打整個服務的總次數，在分派給各 App 之前計數。
+- 不登入的 App：每個 IP 只能用掉全站每日額度的一部分，一分鐘內一直打的封鎖 10 分鐘。
+
+每個使用者各建自己的 Limiter，計數不會互相影響。
 
 ★ 隱私：IP 只當成記憶體裡計數的鍵，不寫 log、不寫資料庫，重啟就清空；超過一分鐘沒動靜的計數會被清掉，
-  每天的份額台北時間午夜清空。SPEC 寫的「不記錄 IP」指的是不保存，這裡沒有違反。
-★ 狀態只在記憶體，router 只有一個 gunicorn worker，所以計數是一致的。重啟或部署會歸零，
-  真正的費用上限是 Google Cloud 上的每日配額。
+  每天的份額台北時間午夜清空。
+★ 狀態只在記憶體，router 只有一個 gunicorn worker，所以計數是一致的。重啟或部署會歸零。
 
 ## 使用者的 IP 怎麼拿
 
@@ -25,7 +27,7 @@ X-Forwarded-For 原封不動留在最前面**，再接上真正的來源 IP。�
 
 ★ 要是哪天 Cloudflare 多了新的網段而這裡沒更新，錯的方向是「把 Cloudflare 的位址當成使用者」：
   很多人會擠在同一個 IP 下一起被限流（看得見的 429），而不是讓攻擊者繞過。
-★ 要是哪天 Render 改了代理的層數，要照實際收到的標頭改這裡和 test_api 的 _xff。
+★ 要是哪天 Render 改了代理的層數，要照實際收到的標頭改這裡和測試裡模擬的標頭。
   網段清單來自 https://www.cloudflare.com/ips/。
 
 ## IPv6 以 /64 為單位計算
@@ -51,17 +53,19 @@ STRIKE_WINDOW_SECONDS = 600.0
 BLOCK_SECONDS = 600.0
 # 記憶體上限：記住的來源超過這麼多就先清掉閒置的，還是太多就整份清空。
 # 清空等於暫時不限流（寧可放過，也不要讓這一層自己把記憶體吃光）。
+# 每天的份額例外：只丟掉用量最少的一半（_trim_daily），用得多的來源不會因為來源變多就重新計算。
 MAX_TRACKED_KEYS = 10_000
-
-_lock = threading.Lock()
+# WSGI environ 裡的記號：App 已經驗過簽章，確定是可信的伺服器送來的（mark_trusted_sender）。
+TRUSTED_SENDER = "router.trusted_sender"
 
 
 class Limiter:
     """一組限流的狀態（每分鐘、封鎖、每天的份額）。"""
 
-    __slots__ = ("hits", "strikes", "blocked_until", "day", "daily")
+    __slots__ = ("lock", "hits", "strikes", "blocked_until", "day", "daily")
 
     def __init__(self) -> None:
+        self.lock = threading.Lock()
         self.hits: dict[tuple[str, str], deque] = {}     # (種類, 來源) -> 時間
         self.strikes: dict[str, deque] = {}               # 來源 -> 被擋的時間
         self.blocked_until: dict[str, float] = {}         # 來源 -> 封鎖到什麼時候
@@ -69,7 +73,7 @@ class Limiter:
         self.daily: dict[tuple[str, str], int] = {}      # (種類, 來源) -> 今天用了幾次
 
     def reset(self) -> None:
-        with _lock:
+        with self.lock:
             self.hits.clear()
             self.strikes.clear()
             self.blocked_until.clear()
@@ -134,9 +138,23 @@ def limit_key(ip: str) -> str:
     return ip
 
 
+def mark_trusted_sender(request) -> None:
+    """App 驗過簽章之後呼叫：這個請求不算進每個 IP 每天的總次數，超過上限時也放行（router/ip_gate.py）。
+
+    ★ 只能在簽章驗過之後呼叫。路徑也要寫在 router/root.py 那個 App 的 signed_paths。
+    """
+    request.environ[TRUSTED_SENDER] = True
+
+
 def _prune(dq: deque, now: float, window: float) -> None:
     while dq and now - dq[0] > window:
         dq.popleft()
+
+
+def _trim_daily(state: Limiter) -> None:
+    if len(state.daily) > MAX_TRACKED_KEYS:
+        most_used = sorted(state.daily.items(), key=lambda item: item[1], reverse=True)
+        state.daily = dict(most_used[:MAX_TRACKED_KEYS // 2])
 
 
 def _trim(state: Limiter, now: float) -> None:
@@ -146,8 +164,7 @@ def _trim(state: Limiter, now: float) -> None:
         if len(state.hits) > MAX_TRACKED_KEYS:
             state.hits.clear()
             state.strikes.clear()
-    if len(state.daily) > MAX_TRACKED_KEYS:
-        state.daily.clear()
+    _trim_daily(state)
     if len(state.blocked_until) > MAX_TRACKED_KEYS:
         for k in [k for k, until in state.blocked_until.items() if until <= now]:
             del state.blocked_until[k]
@@ -167,7 +184,7 @@ def check(state: Limiter, key: str, kind: str, per_minute: int, *, block: bool =
     （同一組 state 的所有 kind 一起封）。全站共用的計數用 block=False。
     """
     now = time.monotonic()
-    with _lock:
+    with state.lock:
         if block:
             until = state.blocked_until.get(key)
             if until is not None:
@@ -200,7 +217,7 @@ def _roll(state: Limiter) -> None:
 
 def take_daily(state: Limiter, key: str, kind: str, limit: int) -> bool:
     """今天這個來源的份額還有就扣一次並回 True；用完了回 False（不扣）。"""
-    with _lock:
+    with state.lock:
         _roll(state)
         _trim(state, time.monotonic())
         used = state.daily.get((kind, key), 0)
@@ -211,7 +228,7 @@ def take_daily(state: Limiter, key: str, kind: str, limit: int) -> bool:
 
 
 def give_back_daily(state: Limiter, key: str, kind: str) -> None:
-    with _lock:
+    with state.lock:
         _roll(state)
         used = state.daily.get((kind, key), 0)
         if used > 0:
@@ -219,6 +236,6 @@ def give_back_daily(state: Limiter, key: str, kind: str) -> None:
 
 
 def used_daily(state: Limiter, key: str, kind: str) -> int:
-    with _lock:
+    with state.lock:
         _roll(state)
         return state.daily.get((kind, key), 0)

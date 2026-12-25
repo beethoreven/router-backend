@@ -45,7 +45,7 @@ def create_app(settings: AppSettings):
         if missing and request.endpoint != "ready" and request.method != "OPTIONS":
             return jsonify({"error": "後端設定不完整，請聯絡管理員", "code": "not_configured"}), 503
 
-    # 限流（每個 IP 的每分鐘上限、每天的份額、封鎖，和全站共用的每分鐘上限）在 routes.py，用 ip_limit.py：
+    # 限流（每個 IP 的每分鐘上限、每天的份額、封鎖，和全站共用的每分鐘上限）在 routes.py，用 shared/ip_limit.py：
     # 全站的每分鐘上限要等輸入檢查通過才算，Flask-Limiter 的裝飾器做不到（它在 handler 之前就計數）。
     # 瀏覽器的 CORS 預檢（OPTIONS）由 CORS 直接回應，不會進到 handler，所以不算次數。
 

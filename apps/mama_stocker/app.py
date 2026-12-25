@@ -19,6 +19,7 @@ import time
 from flask import Blueprint, current_app, jsonify, request, url_for
 
 from router.settings import AppSettings
+from shared import ip_limit
 from shared.flask_app import new_app
 
 from . import config
@@ -185,6 +186,9 @@ def line_webhook():
     # ★ secret 是空的（試跑鑰匙沒設或不合規則）時 verify 一律回 False。
     if not line_signature.verify(raw, request.headers.get("X-Line-Signature"), secret):
         return jsonify({"error": "簽章驗證失敗", "code": "bad_signature"}), 401
+    if not dry_run:
+        # LINE 的訊息都從少數幾個 IP 送來：驗過簽章的不算進每個 IP 每天的次數，不然會漏訊息。
+        ip_limit.mark_trusted_sender(request)
 
     # force：不看 Content-Type。簽章已經證明這包是 LINE 送的，沒有理由因為
     # 標頭寫法不同就把事件安靜地丟掉。
