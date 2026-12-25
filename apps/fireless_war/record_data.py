@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import re
 
 from . import config, google_access
@@ -22,14 +24,33 @@ def validate_datetime_param(datetime_str: str) -> str:
     return datetime_str
 
 
-def find_record(datetime_str: str, *, demo: bool = False) -> str | None:
-    prefix = config.DEMO_RECORD_FILENAME_PREFIX if demo else config.RECORD_FILENAME_PREFIX
-    return google_access.find_file_by_name(f"{prefix}{datetime_str}", config.get().drive_folder_id)
+def find_record(datetime_str: str, email: str, *, demo: bool = False) -> str | None:
+    """demo 對任何 Google 帳號開放,所以只找替這個帳號建的那一份:不同的人選同一個日期時間,各有各的場次檔。"""
+    if demo:
+        files = config.get().demo
+        return google_access.find_file_by_name(
+            f"{files.filename_prefix}{datetime_str}", files.folder_id, mark=_visitor_mark(email))
+    files = config.get().game
+    return google_access.find_file_by_name(f"{files.filename_prefix}{datetime_str}", files.folder_id)
 
 
 def create_record(datetime_str: str, editor_email: str, *, demo: bool = False):
     """(spreadsheet_id, warning)。Apps Script 是同步的:回來時檔案已經建好。"""
-    return google_access.create_via_apps_script(datetime_str, editor_email, demo=demo)
+    if demo:
+        return google_access.create_via_apps_script(
+            config.get().demo, datetime_str, editor_email,
+            description=f"Demo copy for {editor_email} ({_visitor_mark(editor_email)})")
+    return google_access.create_via_apps_script(config.get().game, datetime_str, editor_email)
+
+
+def _visitor_mark(email: str) -> str:
+    """寫在 demo 場次檔的說明欄,用來認出是替誰建的。
+
+    不靠編輯者名單:有些公司帳號不能接受外部分享,加編輯者會失敗,但那個人還是要看得到自己的 demo。
+    訪客改得了自己那份的說明欄,所以記號用密語算出來,寫不出別人的。
+    """
+    key = config.get().demo.script_secret.encode()
+    return hmac.new(key, f"fireless-war demo visitor:{email}".encode(), hashlib.sha256).hexdigest()
 
 
 def is_demo_record(spreadsheet_id: str) -> bool:

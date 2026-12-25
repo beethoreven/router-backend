@@ -2,8 +2,9 @@
 
 Two paths on purpose:
 - Reading (Sheets values, Drive file search) uses the service account, read-only scopes.
-- Creating a session file goes through the Apps Script web app, which runs as the owner's Google
-  account: a service account has no Drive storage quota and can't own new files (storageQuotaExceeded).
+- Creating a session file goes through an Apps Script web app, which runs as a real Google account:
+  a service account has no Drive storage quota and can't own new files (storageQuotaExceeded). The
+  demo has its own web app in its own account, since that account owns every file it creates.
   Calling Drive directly with OAuth doesn't work either: files granted through the Picker were not
   readable afterwards (files.get failed).
 
@@ -30,6 +31,8 @@ GOOGLE_TIMEOUT_SECONDS = 15
 TOKEN_REFRESH_TIMEOUT_SECONDS = 10
 # Copying the template is the slowest call; Apps Script answers only once the copy exists.
 APPS_SCRIPT_TIMEOUT_SECONDS = 30
+# Drive's own maximum for one page. Demo visitors who pick the same date-time have files of the same name.
+MAX_SAME_NAME_FILES = 1000
 
 # A Google file id is letters, digits, "-" and "_". gspread puts the id into the request URL without
 # escaping it, so anything else is refused before it gets that far.
@@ -123,8 +126,11 @@ def _escape_query_value(value: str) -> str:
     return value.replace("\\", "\\\\").replace("'", "\\'")
 
 
-def find_file_by_name(name: str, folder_id: str) -> str | None:
-    """The id of the first non-trashed file with this exact name in the folder, or None."""
+def find_file_by_name(name: str, folder_id: str, *, mark: str | None = None) -> str | None:
+    """The id of the first non-trashed file with this exact name in the folder, or None.
+
+    With `mark`, only a file whose description contains it counts.
+    """
     query = (
         f"name = '{_escape_query_value(name)}' "
         f"and '{_escape_query_value(folder_id)}' in parents "
@@ -132,30 +138,32 @@ def find_file_by_name(name: str, folder_id: str) -> str | None:
     )
     resp = service_account.drive().get(
         f"{DRIVE_API_BASE}/files",
-        params={"q": query, "fields": "files(id, name)"},
+        params={"q": query, "fields": "files(id, name, description)", "pageSize": MAX_SAME_NAME_FILES},
         timeout=GOOGLE_TIMEOUT_SECONDS,
     )
     resp.raise_for_status()
-    files = resp.json().get("files", [])
-    return files[0]["id"] if files else None
+    for file in resp.json().get("files", []):
+        if mark is None or mark in (file.get("description") or ""):
+            return file["id"]
+    return None
 
 
 class AppsScriptError(RuntimeError):
     """Apps Script answered but said the copy failed (its message is meant for people)."""
 
 
-def create_via_apps_script(datetime_str: str, editor_email: str | None, *, demo: bool = False):
-    """Ask Apps Script to copy the template (or FirelessWar_Demo) and add editor_email as an editor.
+def create_via_apps_script(files: config.SessionFiles, datetime_str: str, editor_email: str,
+                           *, description: str | None = None):
+    """Ask that version's Apps Script to copy its template and add editor_email as an editor.
 
     Returns (spreadsheet_id, warning); warning is set when the copy worked but adding the editor didn't.
     Apps Script always answers HTTP 200 (ContentService can't set a status), so success is the
     statusCode field in the body. It redirects (302) to the result; requests follows it as a GET.
     """
-    cfg = config.get()
-    body = {"secret": cfg.apps_script_secret, "datetime": datetime_str, "editor_email": editor_email}
-    if demo:
-        body["mode"] = "demo"
-    resp = requests.post(cfg.apps_script_url, json=body, timeout=APPS_SCRIPT_TIMEOUT_SECONDS)
+    body = {"secret": files.script_secret, "datetime": datetime_str, "editor_email": editor_email}
+    if description:
+        body["description"] = description
+    resp = requests.post(files.script_url, json=body, timeout=APPS_SCRIPT_TIMEOUT_SECONDS)
     resp.raise_for_status()
     result = resp.json()
     if result.get("statusCode") != 200:
