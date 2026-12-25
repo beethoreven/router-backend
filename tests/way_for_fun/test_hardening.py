@@ -58,14 +58,14 @@ def test_an_ip_out_of_daily_share_does_not_take_site_minute_slots(make_service, 
     ("10.29.8.12", "10.29.8.12"),
 ])
 def test_client_ip_reads_from_the_right_and_skips_one_cloudflare_hop(header, expected):
-    from apps.way_for_fun import ip_limit
+    from shared import ip_limit
 
     request = SimpleNamespace(headers={"X-Forwarded-For": header}, remote_addr="10.0.0.1")
     assert ip_limit.client_ip(request) == expected
 
 
 def test_client_ip_without_header_uses_the_connection():
-    from apps.way_for_fun import ip_limit
+    from shared import ip_limit
 
     assert ip_limit.client_ip(SimpleNamespace(headers={}, remote_addr="127.0.0.1")) == "127.0.0.1"
 
@@ -190,7 +190,7 @@ def test_quota_is_not_given_back_on_the_next_day(client, fake_google, monkeypatc
 
 
 def test_expired_blocks_are_trimmed(monkeypatch):
-    from apps.way_for_fun import ip_limit
+    from shared import ip_limit
 
     monkeypatch.setattr(ip_limit, "MAX_TRACKED_KEYS", 3)
     state = ip_limit.Limiter()

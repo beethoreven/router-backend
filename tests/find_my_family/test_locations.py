@@ -149,6 +149,63 @@ def test_state_is_rebuilt_from_the_database_after_restart(client, mom, db):
     assert row["location"] is not None and row["status"] == "online"
 
 
+def _limit_points(monkeypatch, limit):
+    from apps.find_my_family import config
+
+    monkeypatch.setattr(config, "_current", config.FindMyFamilyConfig(
+        **{**config.get().__dict__, "max_stored_points": limit}))
+
+
+def test_each_member_has_a_limit_of_stored_points(client, admin, mom, db, monkeypatch):
+    from apps.find_my_family.state import family
+
+    member_id, h = mom
+    _limit_points(monkeypatch, 5)
+    assert _upload(client, h, [point(25.0, 121.5, 10 - i) for i in range(4)]).get_json()["stored"] == 4
+    resp = _upload(client, h, [point(25.0, 121.5, 2), point(25.0, 121.5, 1)])
+    # 429:App 會把點留著晚點再送;其他 4xx 會讓它丟掉整批。
+    assert resp.status_code == 429 and resp.get_json()["code"] == "stored_points_limit"
+    assert _count(db, member_id) == 4, "整批都不收,不能收一半"
+    assert _upload(client, h, [point(25.0, 121.5, 1)]).get_json()["stored"] == 1
+    assert _upload(client, h, [point(25.0, 121.5, 0)]).status_code == 429
+    # 重啟不會重新計算;其他人不受影響。
+    family.reset_for_tests()
+    assert _upload(client, h, [point(25.0, 121.5, 0)]).status_code == 429
+    assert _upload(client, admin, [point(25.0, 121.5, 0)]).get_json()["stored"] == 1
+
+
+def test_loading_keeps_only_the_newest_points_of_each_member(client, admin, mom, db, monkeypatch):
+    from apps.find_my_family.state import family
+
+    member_id, h = mom
+    now = datetime.now(timezone.utc)
+    with psycopg.connect(db) as conn:
+        for i in range(8):
+            conn.execute("INSERT INTO locations (user_id, lat, lng, recorded_at, source) VALUES (%s, %s, 121, %s, 'android')",
+                         (member_id, 20 + i, now - timedelta(minutes=80 - i * 10)))
+    _limit_points(monkeypatch, 3)
+    family.reset_for_tests()
+    points = client.get(f"/api/v1/trail/{member_id}", headers=h).get_json()["points"]
+    assert [p["lat"] for p in points] == [25, 26, 27]
+
+
+def test_a_batch_is_written_in_one_statement(client, mom, db):
+    from apps.find_my_family import db as app_db
+
+    member_id, _ = mom
+    at = datetime.now(timezone.utc)
+    pts = [{"lat": 25.0 + i, "lng": 121.5, "accuracy_m": None if i % 2 else 7.5, "source": "android",
+            "recorded_at": at - timedelta(minutes=i)} for i in range(3)]
+    with app_db.connection() as conn:
+        with conn.cursor() as cur:
+            assert app_db.insert_points(cur, member_id, pts[:1]) == pts[:1]
+            # 已經有的、同一批裡重複的,都不算新寫入。
+            assert app_db.insert_points(cur, member_id, [*pts, pts[2]]) == pts[1:]
+    with psycopg.connect(db) as conn:
+        rows = conn.execute("SELECT lat, accuracy_m FROM locations ORDER BY lat").fetchall()
+    assert rows == [(25.0, 7.5), (26.0, None), (27.0, 7.5)]
+
+
 def test_rate_limit(client, mom, db, monkeypatch):
     from apps.find_my_family import auth, config
 

@@ -7,6 +7,8 @@
   quotas, for one); with two workers each would count separately.
 ★ More threads than a single app would need: the apps share them, and one slow request
   (a large upload, a slow outside call) must not leave the others waiting.
+★ Every request passes the daily per-IP limit first (router/ip_gate.py); only /health and webhooks with a
+  verified signature are exempt.
 ★ gunicorn's access log is turned off in code. It records every client IP, and the apps promise
   not to keep IPs; Render adds its own flags, so start-up arguments can't be relied on.
 """
@@ -22,6 +24,7 @@ from werkzeug.middleware.dispatcher import DispatcherMiddleware
 
 from router import settings as settings_module
 from router.dispatcher import LazyApp, Mount, build_mounts
+from router.ip_gate import DailyIpGate
 
 # Every app this service hosts. Adding one: put its package under apps/<name>/ with a
 # create_app(settings) function, then add a line here. The name is also its URL prefix and its
@@ -30,7 +33,7 @@ MOUNTS: tuple[Mount, ...] = (
     Mount("all-mo-diary", "apps.all_mo_diary.app:create_app"),
     Mount("mama-fufood", "apps.mama_fufood.app:create_app"),
     Mount("fireless-war", "apps.fireless_war.app:create_app"),
-    Mount("mama-stocker", "apps.mama_stocker.app:create_app"),
+    Mount("mama-stocker", "apps.mama_stocker.app:create_app", signed_paths=("/line/webhook",)),
     Mount("way-for-fun", "apps.way_for_fun.app:create_app"),
     Mount("all-know-note", "apps.all_know_note.app:create_app"),
     Mount("find-my-family", "apps.find_my_family.app:create_app"),
@@ -43,6 +46,7 @@ def build(mounts: tuple[Mount, ...] = MOUNTS, environ=None):
     logging.getLogger("gunicorn.access").disabled = True
 
     all_settings = settings_module.load_all([m.name for m in mounts], environ)
+    per_day = settings_module.requests_per_ip_per_day(environ)
     lazy = build_mounts(mounts, all_settings)
     root = Flask("router")
     root.json.ensure_ascii = False
@@ -69,7 +73,9 @@ def build(mounts: tuple[Mount, ...] = MOUNTS, environ=None):
         messages = {404: "找不到這個網址", 405: "不支援這個操作"}
         return jsonify({"error": messages.get(exc.code, exc.name), "code": f"http_{exc.code}"}), exc.code
 
-    root.wsgi_app = DispatcherMiddleware(root.wsgi_app, lazy)
+    root.wsgi_app = DailyIpGate(
+        DispatcherMiddleware(root.wsgi_app, lazy), per_day=per_day,
+        signed_paths=[m.prefix + path for m in mounts for path in m.signed_paths])
     root.extensions["router.mounts"] = lazy
     return root
 

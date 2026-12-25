@@ -6,6 +6,7 @@
     shared.database        one Postgres connection per call, per-app and process-wide caps, schema once
     shared.payload         request size limits and gzip-bomb-safe decompression
     shared.quota           per-person daily counters kept in memory (Taipei day)
+    shared.ip_limit        the caller's real IP behind Render's proxies, and per-IP counters in memory
     shared.rejections      count rejected requests, one summary line a minute
     shared.snapshot_cache  an in-memory copy of public data, reloaded from the database
     shared.flask_app       a Flask app with JSON errors, size limit and CORS set up the same way

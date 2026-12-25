@@ -16,6 +16,7 @@ ADMIN_PATHS = [
     ("get", "/api/v1/admin/members"), ("post", "/api/v1/admin/members"),
     ("patch", "/api/v1/admin/members/1"), ("get", "/api/v1/admin/members/1/locations"),
     ("delete", "/api/v1/admin/members/1/locations"), ("get", "/api/v1/admin/audit"),
+    ("post", "/api/v1/admin/members/1/revoke-passes"),
     ("get", "/api/v1/admin/logins"),
     ("get", "/api/v1/admin/app-versions"), ("put", "/api/v1/admin/app-versions/android"),
 ]
@@ -107,6 +108,17 @@ def test_audit_log_records_writes_and_denials(client, admin, mom, db):
     assert ("mom@example.com", "list_members", "denied") in actions
     assert (FIRST_ADMIN, "update_member", "ok") in actions
     assert (FIRST_ADMIN, "add_member", "ok") in actions
+
+
+def test_downloading_locations_is_recorded(client, admin, mom, db):
+    member_id, _ = mom
+    assert client.get(f"/api/v1/admin/members/{member_id}/locations", headers=admin).status_code == 200
+    rows = client.get("/api/v1/admin/audit", headers=admin).get_json()["rows"]
+    assert (rows[0]["actor"], rows[0]["action"].split(".")[-1], rows[0]["target"], rows[0]["result"]) == (
+        FIRST_ADMIN, "export_locations", "mom@example.com", "ok")
+    # 沒有這個人就沒有讀到東西,不記。
+    assert client.get("/api/v1/admin/members/99999/locations", headers=admin).status_code == 404
+    assert len(client.get("/api/v1/admin/audit", headers=admin).get_json()["rows"]) == len(rows)
 
 
 def test_login_log_is_visible_to_admins(client, admin, db):

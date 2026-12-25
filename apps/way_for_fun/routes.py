@@ -11,7 +11,7 @@
 rate_limited、google_unavailable、data_unavailable、busy（同時在排的行程或在等 Google 的請求太多）、
 monthly_limit（這個月的 Google 免費額度用完了，google_budget.py）。
 
-防濫用（沒有登入；細節見 ip_limit.py）：每支會花 Google 額度的端點依序檢查
+防濫用（沒有登入；細節見 shared/ip_limit.py）：每支會花 Google 額度的端點依序檢查
   1. 每個 IP 的每分鐘上限（不管輸入對不對都算）。一直超過的封鎖 10 分鐘。
   2. 輸入檢查。不對的回 400，不扣下面任何一種次數。
   3. 這個 IP 今天的份額還有沒有（只看不扣）。用完的不能再占全站的每分鐘名額。
@@ -33,12 +33,12 @@ import threading
 
 from flask import Flask, g, jsonify, request
 
+from shared import ip_limit, timeutil
 from shared.payload import PayloadError
-from shared import timeutil
 from shared.quota import DailyCounter
 from shared.snapshot_cache import public_status
 
-from . import age, age_rules, cache, categories, config, db, google_budget, inputs, ip_limit, modes, recommend, sources
+from . import age, age_rules, cache, categories, config, db, google_budget, inputs, modes, recommend, sources
 from .planner import plan as planner, routine as routine_mod, stops as stops_mod
 from .google_maps import places as gplaces
 from .google_maps.client import Deadline, GoogleError

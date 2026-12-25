@@ -13,6 +13,7 @@
     login_attempts   登入紀錄:時間、email、結果。不記 IP。保留 30 天(寫入時順便刪)。
     app_versions     每個平台的最低可用版本、強制更新的原因與更新連結(versions.py)。
     admin_audit_log  管理員的操作紀錄(shared.audit_log)。
+    app_pass_revocations  登出所有裝置的時間,每個帳號一列(shared.pass_revocations)。
 
 ★ 心跳不寫資料庫(只更新記憶體,state.py):心跳每 30 分鐘一次,寫進資料庫的話 Neon 永遠不會休眠,
   超過免費額度。
@@ -22,7 +23,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from shared import audit_log
+from shared import audit_log, pass_revocations
 from shared.database import Database
 
 from . import config, versions
@@ -69,6 +70,7 @@ def _create_tables(cur) -> None:
     cur.execute(_DDL)
     cur.execute(audit_log.schema_sql("admin_audit_log"))
     cur.execute(versions.SCHEMA)
+    cur.execute(pass_revocations.schema_sql("app_pass_revocations"))
 
 
 # ★ schema_lock 不能改:連同一個資料庫的其他行程(例如重疊的部署)要排同一把鎖,建表才不會互撞。
@@ -105,31 +107,38 @@ def user_by_email(cur, email: str) -> dict | None:
     return user_row(r) if r else None
 
 
-def recent_points(cur, since: datetime) -> list[tuple]:
-    """active 成員從 since 起的點,依成員與時間排序:(user_id, lat, lng, accuracy_m, recorded_at, source)。"""
+def recent_points(cur, since: datetime, per_member: int) -> list[tuple]:
+    """active 成員從 since 起的點,依成員與時間排序:(user_id, lat, lng, accuracy_m, recorded_at, source)。
+
+    每個人最多讀最新的 per_member 個:全部都會放進記憶體,不能讓資料表裡有多少就讀多少。
+    """
     cur.execute(
-        "SELECT l.user_id, l.lat, l.lng, l.accuracy_m, l.recorded_at, l.source"
-        "  FROM locations l JOIN users u ON u.id = l.user_id"
-        " WHERE u.status = 'active' AND l.recorded_at >= %s"
-        " ORDER BY l.user_id, l.recorded_at",
-        (since,),
+        "SELECT u.id, p.lat, p.lng, p.accuracy_m, p.recorded_at, p.source"
+        "  FROM users u CROSS JOIN LATERAL ("
+        "       SELECT lat, lng, accuracy_m, recorded_at, source FROM locations"
+        "        WHERE user_id = u.id AND recorded_at >= %s"
+        "        ORDER BY recorded_at DESC LIMIT %s) p"
+        " WHERE u.status = 'active'"
+        " ORDER BY u.id, p.recorded_at",
+        (since, per_member),
     )
     return cur.fetchall()
 
 
 def insert_points(cur, user_id: int, points: list[dict]) -> list[dict]:
-    """寫入位置點,回傳真的新寫入的那些(重送的同一個點不會重複)。"""
-    stored = []
+    """一次寫入整批位置點,回傳真的新寫入的那些(重送的同一個點不會重複)。"""
+    unique: dict[tuple, dict] = {}
     for p in points:
-        cur.execute(
-            "INSERT INTO locations (user_id, lat, lng, accuracy_m, recorded_at, source)"
-            " VALUES (%s, %s, %s, %s, %s, %s)"
-            " ON CONFLICT (user_id, recorded_at, source) DO NOTHING RETURNING id",
-            (user_id, p["lat"], p["lng"], p["accuracy_m"], p["recorded_at"], p["source"]),
-        )
-        if cur.fetchone():
-            stored.append(p)
-    return stored
+        unique.setdefault((p["recorded_at"], p["source"]), p)
+    batch = list(unique.values())
+    cur.execute(
+        "INSERT INTO locations (user_id, lat, lng, accuracy_m, recorded_at, source)"
+        " SELECT %s, * FROM unnest(%s::float8[], %s::float8[], %s::real[], %s::timestamptz[], %s::text[])"
+        " ON CONFLICT (user_id, recorded_at, source) DO NOTHING RETURNING recorded_at, source",
+        (user_id, *([p[k] for p in batch] for k in ("lat", "lng", "accuracy_m", "recorded_at", "source"))),
+    )
+    stored = set(cur.fetchall())
+    return [p for key, p in unique.items() if key in stored]
 
 
 def prune_active_points(cur, before: datetime) -> None:

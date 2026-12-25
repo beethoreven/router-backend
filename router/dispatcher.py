@@ -37,10 +37,15 @@ RETRY_SECONDS = 60
 
 @dataclass(frozen=True)
 class Mount:
-    """One app: its name (also the URL prefix) and where its factory lives ("module:function")."""
+    """One app: its name (also the URL prefix) and where its factory lives ("module:function").
+
+    signed_paths: paths under the prefix whose sender the app authenticates by signature (a webhook), exempt
+    from the daily per-IP limit once it has (router/ip_gate.py).
+    """
 
     name: str
     factory: str
+    signed_paths: tuple[str, ...] = ()
 
     @property
     def prefix(self) -> str:

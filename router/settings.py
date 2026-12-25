@@ -53,6 +53,13 @@ PER_APP_KEYS = (
 UNIQUE_KEYS = ("DATABASE_URL", "SESSION_SECRET")
 
 
+# The service's own settings (no app prefix, single underscores).
+REQUESTS_PER_IP_PER_DAY_KEY = "ROUTER_REQUESTS_PER_IP_PER_DAY"
+# A map page left open all day sends about 1,440 requests; a whole family behind one home connection
+# stays far below this.
+REQUESTS_PER_IP_PER_DAY = 10_000
+
+
 class ConfigError(RuntimeError):
     """A setting is wrong. The message names the variable, never its value."""
 
@@ -152,3 +159,18 @@ def load_all(app_names: Iterable[str], environ: Mapping[str, str] | None = None)
             seen[v] = name
 
     return {n: AppSettings(n, MappingProxyType(values[n])) for n in names}
+
+
+def requests_per_ip_per_day(environ: Mapping[str, str] | None = None) -> int:
+    """How many requests one IP may send to the whole service per Taipei day (router/ip_gate.py)."""
+    raw = (os.environ if environ is None else environ).get(REQUESTS_PER_IP_PER_DAY_KEY, "").strip()
+    if not raw:
+        return REQUESTS_PER_IP_PER_DAY
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value < 1:
+        # Zero would refuse every request to every app, so it is a mistake, not a way to switch this off.
+        raise ConfigError(f"{REQUESTS_PER_IP_PER_DAY_KEY} must be a whole number of at least 1.")
+    return value

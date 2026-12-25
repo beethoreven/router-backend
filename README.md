@@ -38,6 +38,7 @@ https://router-backend-3hl2.onrender.com
 wsgi.py               gunicorn 進入點
 router/
   root.py             MOUNTS（有哪些 App）、/health、/ready
+  ip_gate.py          每個 IP 每天的總次數，在分派給各 App 之前計數
   dispatcher.py       每個 App 延遲載入；載入失敗只有那個前綴回 503
   settings.py         讀 <APP>__ 前綴的環境變數；設定寫錯服務直接起不來
 shared/               各 App 共用的安全機制與基礎設施（見下一節）
@@ -46,6 +47,8 @@ tests/                router 與 shared 的測試；tests/<套件>/ 是各 App �
 ```
 
 **一個 App 壞掉不拖垮其他 App。** 每個 App 在第一次有請求時才載入；載入失敗，只有那個前綴回 503，其他前綴照常。`/health` 不載入任何 App，所以保活不會因為某個 App 的問題而失敗。
+
+**每個 IP 每天有總次數上限。** Render 免費方案每月的對外流量是固定的，所有 App 共用，被拒絕的請求（401、404）一樣要回資料。所以在分派給各 App 之前先計數，不存在的網址也算；超過 `ROUTER_REQUESTS_PER_IP_PER_DAY`（預設 10,000）就回沒有內容的 429，台北時間隔天恢復。兩種請求不受限：`GET /health`（Render 的健康檢查，擋到它服務會一直被重啟），以及 App 驗過簽章的 webhook（訊息都從少數幾個 IP 送來，擋到就會漏訊息；路徑寫在 `MOUNTS` 的 `signed_paths`，App 驗過簽章後呼叫 `ip_limit.mark_trusted_sender`）。
 
 ### 共用的部分（`shared/`）
 
@@ -61,6 +64,7 @@ API 每個 App 不同，留在各自的 App；跟 API 沒有直接關係的安�
 | `database` | 每次開一條連線、每個 App 與整個行程兩層上限、逾時、advisory lock 下建表一次 |
 | `payload` | 請求大小上限、gzip 解壓上限（防壓縮炸彈） |
 | `quota` | 每人每天的次數（記憶體、台北時間） |
+| `ip_limit` | 從 Render 前面的代理標頭讀出真正的來源 IP（偽造的 `X-Forwarded-For` 換不掉）、每個 IP 的次數上限與封鎖；IP 只當記憶體裡計數的鍵 |
 | `rejections` | 被拒絕的請求只計數，每分鐘一行彙總 |
 | `snapshot_cache` | 公用資料的記憶體副本，熱路徑不碰資料庫 |
 | `flask_app` | `new_app`：統一的 JSON 錯誤、大小上限；`allow_cors`：只收精確的來源 |
@@ -190,6 +194,8 @@ uv pip compile requirements-dev.in --generate-hashes --python-version 3.15 --no-
 
 `DATABASE_URL` 與 `SESSION_SECRET` 每個 App 都必須不同，相同的話服務起不來。
 
+整個服務共用、不加 App 前綴的只有一個，選填：`ROUTER_REQUESTS_PER_IP_PER_DAY`，每個 IP 每天（台北時間）最多幾次請求，預設 10,000。
+
 ---
 
 # English
@@ -232,6 +238,7 @@ Each app's API, data and go-live steps are in its own project's README.
 wsgi.py               gunicorn entry point
 router/
   root.py             MOUNTS (which apps exist), /health, /ready
+  ip_gate.py          the daily request count per IP, taken before any app is reached
   dispatcher.py       loads each app lazily; a failed load answers 503 on that prefix only
   settings.py         reads <APP>__-prefixed environment variables; a wrong setting stops the service
 shared/               security mechanisms and infrastructure shared by the apps (next section)
@@ -240,6 +247,8 @@ tests/                tests for router and shared; tests/<package>/ holds each a
 ```
 
 **One broken app does not take the others down.** Each app is loaded on its first request; if loading fails, only that prefix answers 503 and the others keep working. `/health` loads no app, so keep-alive never fails because of one app's problem.
+
+**Each IP has a daily request limit.** Render's free plan includes a fixed amount of outbound traffic a month, shared by every app, and a refused request (401, 404) still costs a response. Requests are therefore counted before they reach an app, unknown URLs included; past `ROUTER_REQUESTS_PER_IP_PER_DAY` (default 10,000) the answer is a 429 with no body, until the next day in Taipei time. Two kinds of request are exempt: `GET /health` (Render's health check; refusing it would make Render restart the service over and over) and webhooks whose signature the app has verified (they all come from a few IPs, and a refused one is a lost message; the path is declared in `signed_paths` in `MOUNTS`, and the app calls `ip_limit.mark_trusted_sender` after checking the signature).
 
 ### Shared Code (`shared/`)
 
@@ -255,6 +264,7 @@ APIs differ per app and stay in each app; security mechanisms and infrastructure
 | `database` | One connection per use, two caps (per app and per process), timeouts, tables created once under an advisory lock |
 | `payload` | Request size limit and a gzip decompression limit (against compression bombs) |
 | `quota` | Per-person daily counts (in memory, Taipei time) |
+| `ip_limit` | Reads the caller's real IP from the headers of the proxies in front of Render (a forged `X-Forwarded-For` doesn't change it); per-IP limits and blocking; an IP is only a counting key in memory |
 | `rejections` | Refused requests are only counted, summarised in one line per minute |
 | `snapshot_cache` | In-memory copy of public data so hot paths skip the database |
 | `flask_app` | `new_app`: uniform JSON errors and size limit; `allow_cors`: exact origins only |
@@ -383,3 +393,5 @@ Every variable needs the app's prefix (`ALL_MO_DIARY__`, `MAMA_FUFOOD__`, `MAMA_
 | find-my-family | `DATABASE_URL`, `GOOGLE_CLIENT_ID`, `SESSION_SECRET`, `ALLOWED_ORIGINS`, `FIRST_ADMIN_EMAIL`, plus some optional reporting thresholds and limits |
 
 `DATABASE_URL` and `SESSION_SECRET` must differ between apps; if two match, the service won't start.
+
+One optional variable belongs to the whole service and takes no app prefix: `ROUTER_REQUESTS_PER_IP_PER_DAY`, the most requests one IP may send per day (Taipei time); default 10,000.

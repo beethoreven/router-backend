@@ -7,6 +7,8 @@ admin_audit_log(shared.audit_log 的 hook,只記時間、帳號、動作、對�
 - 名單用 email 加人;那個人第一次登入時才綁定 Google 帳號。
 - 移出(status = removed):立刻不能登入、不能上傳;他的位置點**不再自動刪除**,只有管理員在這裡
   按刪除才會刪。恢復(status = active)之後,超過 24 小時的點又會照常自動刪除。
+- 移出與恢復都會撤銷他的通行證:恢復之後要重新登入,以前發出去的通行證不會跟著復活。
+- 登出他的所有裝置(手機掉了):只撤銷通行證,他還在名單上,重新登入就能用。
 - 只能刪「已移出」成員的位置點:使用中的成員本來就只留 24 小時。
 - 第一位管理員(FIND_MY_FAMILY__FIRST_ADMIN_EMAIL)不能被移出、不能拿掉管理員;
   沒有設第一位管理員時,最後一位使用中的管理員也不能被移出或拿掉管理員。
@@ -25,7 +27,7 @@ from shared import payload
 from shared.textutil import graphemes
 
 from . import config, db, latest_release, versions
-from .auth import audit, error, is_admin, member_required
+from .auth import audit, error, is_admin, member_required, passes
 from .routes import DEFAULT_COLOR, ms
 from .state import family
 
@@ -164,16 +166,37 @@ def update_member(member_id: int):
             and not _admin_left_after(member_id, new_admin, new_status)):
         return error(409, "last_admin", "至少要留一位管理員")
 
+    status_changes = "status" in changes and changes["status"] != target["status"]
+    if status_changes and target["google_sub"]:
+        # 先撤銷再改名單:撤銷失敗就整個不做(回 503,可以再按一次),不會留下已移出卻還有有效通行證的人。
+        passes.revoke(target["google_sub"])
+
     sets, values = [], []
     for column, value in changes.items():
         sets.append(f"{column} = %s")
         values.append(value)
-    if "status" in changes and changes["status"] != target["status"]:
+    if status_changes:
         sets.append("removed_at = " + ("now()" if changes["status"] == "removed" else "NULL"))
     with db.connection() as conn:
         with conn.cursor() as cur:
             cur.execute(f"UPDATE users SET {', '.join(sets)} WHERE id = %s", (*values, member_id))
     family.reload()
+    return jsonify({"ok": True})
+
+
+@bp.post("/api/v1/admin/members/<int:member_id>/revoke-passes")
+@member_required(admin=True)
+def revoke_member_passes(member_id: int):
+    """登出這個人的所有裝置:到現在為止發給他的通行證全部失效。他重新登入就能用,名單不變。
+
+    他的手機收到 401 會登出並停止回報位置,所以在他重新登入之前,地圖上的位置不會更新。
+    """
+    target = family.members.get(member_id)
+    if target is None:
+        return error(404, "not_found", "找不到這位家人")
+    g.audit_target = target["email"]
+    if target["google_sub"]:  # 還沒登入過的人沒有通行證
+        passes.revoke(target["google_sub"])
     return jsonify({"ok": True})
 
 
@@ -184,6 +207,9 @@ def export_locations(member_id: int):
     target = family.members.get(member_id)
     if target is None:
         return error(404, "not_found", "找不到這位家人")
+    # 讀取預設不記;這裡讀的是一個人的全部位置,要留下操作紀錄。
+    g.audit_read = True
+    g.audit_target = target["email"]
     with db.connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -270,11 +296,10 @@ def update_app_version(platform: str):
     url = body.get("update_url", "")
     if not isinstance(reason, str) or len(reason.strip()) > versions.MAX_REASON:
         return error(400, "bad_reason", f"原因要在 {versions.MAX_REASON} 字以內")
-    if not isinstance(url, str) or len(url.strip()) > versions.MAX_URL:
-        return error(400, "bad_url", "更新連結太長")
-    url = url.strip()
-    if url and not url.startswith("https://"):
-        return error(400, "bad_url", "更新連結要以 https:// 開頭")
+    url = url.strip() if isinstance(url, str) else None
+    if url is None or (url and not versions.is_release_url(url)):
+        return error(400, "bad_url", "更新連結只能是這個 App 的 GitHub Release 頁面(…/releases/latest 或"
+                                     " …/releases/tag/vX.Y.Z);留空就用最新版的頁面")
     with db.connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
