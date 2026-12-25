@@ -62,3 +62,42 @@ class DailyCounter:
         with self._lock:
             self._day = None
             self._counts = {}
+
+
+class DailyIds:
+    """每人今天收過哪些編號(例如今天收下的意見回饋),只放在記憶體。
+
+    重送同一則、或今天的份已經滿了,答案都不用問資料庫。台北時間午夜清空;重啟之後是空的,那時照樣
+    問資料庫,答案一樣。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._day: date | None = None
+        self._ids: dict[str, set[str]] = {}
+
+    def _roll(self) -> None:
+        today = timeutil.taipei_today()
+        if self._day != today:
+            self._day = today
+            self._ids = {}
+
+    def add(self, key: str, value: str) -> None:
+        with self._lock:
+            self._roll()
+            self._ids.setdefault(key, set()).add(value)
+
+    def has(self, key: str, value: str) -> bool:
+        with self._lock:
+            self._roll()
+            return value in self._ids.get(key, ())
+
+    def count(self, key: str) -> int:
+        with self._lock:
+            self._roll()
+            return len(self._ids.get(key, ()))
+
+    def clear(self) -> None:
+        with self._lock:
+            self._day = None
+            self._ids = {}
