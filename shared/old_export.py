@@ -15,6 +15,7 @@ The file is read, checked, converted and compressed in a process of its own with
 
 from __future__ import annotations
 
+import importlib
 import json
 import logging
 import subprocess
@@ -79,6 +80,7 @@ class Converter:
         self._formats = formats
         # All that is remembered about an account: in memory, until midnight in Taipei.
         self.files = DailyCounter(daily_limit)
+        self._checked: str | None = None
 
     def answer(self, request, account: str) -> Response:
         """The whole request. Refusals are PayloadError, which shared.flask_app answers."""
@@ -110,6 +112,21 @@ class Converter:
             log.error("format conversion failed: %s", outcome["failed"])
             raise payload.PayloadError("轉換失敗，請把這個問題回報給我們", 500, "convert_failed")
         return _json(outcome["status"], {key: value for key, value in outcome.items() if key != "status"})
+
+    def check(self) -> str:
+        """Whether converting works where this runs, for an app's /ready: its oldest sample goes through the same
+        process a real file does. "ok", or what went wrong ("busy" while a file is being converted).
+
+        ★ Run once per start, so calling it over and over costs nothing."""
+        if self._checked is None and _converting.acquire(blocking=False):
+            try:
+                package = importlib.import_module(self._formats)
+                sample = Path(package.__file__).parent / "samples" / f"v{min(package.CONVERTERS)}.json"
+                outcome, _ = run_in_child(self._formats, sample.read_bytes(), False)
+                self._checked = "ok" if outcome["status"] == 200 else outcome.get("failed") or outcome["code"]
+            finally:
+                _converting.release()
+        return self._checked or "busy"
 
     def clear(self) -> None:
         """For tests: a new day."""
