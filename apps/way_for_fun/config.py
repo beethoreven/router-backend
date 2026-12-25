@@ -3,8 +3,10 @@
     WAY_FOR_FUN__DATABASE_URL          Neon 的連線字串（-pooler 那一個）：地點資料、假日、匯入紀錄
     WAY_FOR_FUN__GOOGLE_MAPS_API_KEY   伺服器用的 Google 金鑰，只開 Places API (New) 和 Routes API
     WAY_FOR_FUN__ALLOWED_ORIGINS       網站的來源，例如 https://way-for-fun.github.io
+    WAY_FOR_FUN__FAMILY_KEY            家人通行碼，至少 32 個字元的亂數。除了 /ready 和 /api/meta，
+                                       每支 API 都要帶（routes.require_family_key）
 
-其他設定都有預設值（見下面的欄位）。前三個缺任何一個時，app 照樣載入，但每個請求都回
+其他設定都有預設值（見下面的欄位）。前四個缺任何一個時，app 照樣載入，但每個請求都回
 503 not_configured（app.py），/way-for-fun/ready 會列出缺哪些。
 
 其他模組一律用 `config.get()` 取值，不讀 os.environ。
@@ -21,6 +23,8 @@ from dataclasses import dataclass, field
 from router.settings import AppSettings, env_prefix
 
 APP_NAME = "way-for-fun"
+# 通行碼太短就猜得到；短於這個長度當成沒設。
+MIN_FAMILY_KEY_CHARS = 32
 
 
 @dataclass(frozen=True)
@@ -29,6 +33,7 @@ class WayForFunConfig:
     database_url: str = field(default="", repr=False)
     google_maps_api_key: str = field(default="", repr=False)
     allowed_origins: tuple[str, ...] = ()
+    family_key: str = field(default="", repr=False)
     # 只有本機的 LLM 分類 CLI 會用到。base_url 明確寫出來，不吃 shell 裡的 ANTHROPIC_BASE_URL。
     anthropic_api_key: str = field(default="", repr=False)
     anthropic_base_url: str = "https://api.anthropic.com"
@@ -53,6 +58,7 @@ class WayForFunConfig:
             database_url=s.text("DATABASE_URL"),
             google_maps_api_key=s.text("GOOGLE_MAPS_API_KEY"),
             allowed_origins=s.origins(),
+            family_key=s.text("FAMILY_KEY"),
             anthropic_api_key=s.text("ANTHROPIC_API_KEY"),
             anthropic_base_url=s.text("ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip("/"),
             recommend_daily_limit=s.int("RECOMMEND_DAILY_LIMIT", 40),
@@ -72,8 +78,12 @@ class WayForFunConfig:
             "DATABASE_URL": self.database_url,
             "GOOGLE_MAPS_API_KEY": self.google_maps_api_key,
             "ALLOWED_ORIGINS": self.allowed_origins,
+            "FAMILY_KEY": self.family_key,
         }
-        return [f"{env_prefix(APP_NAME)}{k}" for k, v in required.items() if not v]
+        names = [f"{env_prefix(APP_NAME)}{k}" for k, v in required.items() if not v]
+        if 0 < len(self.family_key) < MIN_FAMILY_KEY_CHARS:
+            names.append(f"{env_prefix(APP_NAME)}FAMILY_KEY (at least {MIN_FAMILY_KEY_CHARS} characters)")
+        return names
 
 
 _current = WayForFunConfig()
