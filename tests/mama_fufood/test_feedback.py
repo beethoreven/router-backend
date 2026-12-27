@@ -167,6 +167,13 @@ def test_delete_by_email(client, admin_token):
     assert client.get("/api/admin/feedback", headers=h).get_json()["total"] == 1
 
 
+def test_a_page_past_the_end_is_empty_however_large(client, admin_token):
+    assert client.post("/api/v1/feedback", json=_feedback(), headers=pass_headers()).status_code == 201
+    for page in ("2", "9" * 22):
+        resp = client.get(f"/api/admin/feedback?page={page}", headers=admin_headers(admin_token))
+        assert resp.status_code == 200 and resp.get_json()["total"] == 1 and resp.get_json()["items"] == []
+
+
 def test_attempts_are_capped_in_memory_before_the_database(client, db, monkeypatch):
     """登入了也不能無限次叫醒資料庫:超過嘗試次數就在記憶體擋下。"""
     from apps.mama_fufood import routes as public

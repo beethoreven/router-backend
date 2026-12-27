@@ -108,6 +108,8 @@ def logout():
     if admin.sessions.looks_valid(token):
         with db.connection() as conn:
             with conn.cursor() as cur:
+                # Whose session ends, for the audit row. None for one that had already ended: no row.
+                g.audit_actor = admin.sessions.resolve(cur, token)
                 admin.sessions.delete(cur, token)
     admin.forget(token)
     return jsonify({"ok": True})
@@ -332,6 +334,8 @@ def add_admin():
         return _error(400, "invalid", "Email 格式不對")
     if not isinstance(note, str) or len(note) > 100:
         return _error(400, "invalid", "備註要是 100 字以內的文字")
+    if email == config.get().first_admin_email:
+        return _error(400, "invalid", "這個帳號已經是第一位管理員（由環境變數設定），不用新增")
     _edit(admin.admins.add, email, note.strip(), g.admin_email)
     admin.forget_all()
     return jsonify({"ok": True}), 201

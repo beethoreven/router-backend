@@ -103,6 +103,26 @@ def test_revoking_is_capped_per_account_per_day(client, db):
     assert client.post("/api/v1/session/revoke-all", headers=_sign_in(client, "user-2")).status_code == 200
 
 
+def test_a_revoke_the_database_did_not_take_uses_no_attempt(client, db, monkeypatch):
+    """資料庫連不上、沒有登出任何裝置時不算一次;恢復後當天照樣按得了。"""
+    import psycopg
+
+    from apps.mama_fufood import db as app_db
+    from apps.mama_fufood import routes
+
+    asking = _sign_in(client)
+    assert _check(client, asking).status_code == 200
+
+    def down(*_a, **_k):
+        raise psycopg.OperationalError("down")
+
+    with monkeypatch.context() as m:
+        m.setattr(app_db.database, "connection", down)
+        for _ in range(routes.REVOKE_ATTEMPTS_PER_DAY):
+            assert client.post("/api/v1/session/revoke-all", headers=asking).status_code == 503
+    assert client.post("/api/v1/session/revoke-all", headers=asking).status_code == 200
+
+
 def test_a_google_token_from_before_the_revoke_can_not_sign_back_in(client, db, monkeypatch):
     """另一支手機記憶體裡還沒過期的 Google 憑證(登出所有裝置之前發的)換不到通行證;
     按完之後真的重新登入(Google 發新的憑證)照常可以。"""

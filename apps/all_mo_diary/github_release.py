@@ -32,6 +32,7 @@ TAG = "all-mo-diary"
 CHUNK = 256 * 1024
 MAX_FONT_BYTES = 120 * 1024 * 1024
 _SIGNATURES = (b"OTTO", b"\x00\x01\x00\x00", b"true", b"typ1")
+_UNREACHABLE = "傳到 GitHub 時連線失敗，請再試一次"
 
 
 class UploadError(ValueError):
@@ -138,7 +139,11 @@ def upload(stream, length: int, font_id: int, repo: str, token: str) -> dict:
         raise UploadError("後端還沒設定字體的 GitHub repo（ALL_MO_DIARY__FONTS_REPO、ALL_MO_DIARY__GITHUB_TOKEN）", 503)
     if length <= 0:
         raise UploadError("沒有收到檔案")
-    release = _release_id(repo, token)
+    try:
+        release = _release_id(repo, token)
+    except requests.RequestException as exc:
+        log.warning("font %s: GitHub unreachable before the upload: %s", font_id, type(exc).__name__)
+        raise UploadError(_UNREACHABLE, 502) from exc
     hasher = _Hasher()
     name = f"font-{font_id}-{secrets.token_hex(4)}.otf.gz"
     body = _Body(stream, length, hasher)
@@ -155,7 +160,7 @@ def upload(stream, length: int, font_id: int, repo: str, token: str) -> dict:
         if body.failure:
             raise body.failure from exc
         log.warning("font %s upload to GitHub failed: %r", font_id, exc)
-        raise UploadError("傳到 GitHub 時連線失敗，請再試一次", 502) from exc
+        raise UploadError(_UNREACHABLE, 502) from exc
     failure = [body.failure] if body.failure else []
     if failure:
         _delete_asset(resp, repo, token)

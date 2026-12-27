@@ -72,6 +72,15 @@ def test_requests_without_an_identity_are_never_recorded(diary):
     assert len(_rows(diary, admin)) == before
 
 
+def test_signing_out_is_recorded_once_and_only_for_a_live_session(diary):
+    admin = admin_headers(diary)
+    leaving = admin_headers(diary)
+    assert diary.post(f"{ADMIN}/logout", headers=leaving).status_code == 200
+    assert diary.post(f"{ADMIN}/logout", headers=leaving).status_code == 200  # that session has ended
+    got = [(r["actor"], r["action"], r["result"]) for r in _rows(diary, admin)]
+    assert got.count(("admin@example.com", "diary_admin.logout", "ok")) == 1
+
+
 def test_only_admins_can_read_it_and_pages_go_back_in_time(diary):
     admin = admin_headers(diary)
     assert diary.get(f"{ADMIN}/audit").status_code == 401

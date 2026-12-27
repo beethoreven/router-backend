@@ -134,6 +134,20 @@ def test_admin_whitelist(client, admin_token):
     assert client.delete("/api/admin/admins/admin@example.com", headers=h).status_code == 400
 
 
+def test_the_first_admin_is_not_added_again_and_never_offered_for_removal(client, admin_token):
+    from apps.mama_fufood import db as app_db
+
+    h = admin_headers(admin_token)
+    resp = client.post("/api/admin/admins", headers=h, json={"email": "Admin@example.com"})
+    assert resp.status_code == 400 and "已經是" in resp.get_json()["error"]
+    # 設成第一位管理員之前就已經在名單裡。
+    with app_db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO admins (email) VALUES ('admin@example.com')")
+    listed = client.get("/api/admin/admins", headers=h).get_json()["admins"]
+    assert [(a["email"], a["fixed"]) for a in listed] == [("admin@example.com", True)]
+
+
 def test_formats_are_written_from_code(client, admin_token):
     rows = client.get("/api/admin/formats", headers=admin_headers(admin_token)).get_json()["formats"]
     by_version = {r["format_version"]: r for r in rows}

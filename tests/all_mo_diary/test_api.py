@@ -115,6 +115,16 @@ def test_font_name_validation(diary):
     assert diary.post(f"{ADMIN}/fonts", json={"name": "字" * 41}, headers=admin).status_code == 400
 
 
+def test_font_sort_is_a_whole_number_of_at_most_nine_digits(diary):
+    admin = admin_headers(diary)
+    font_id = diary.post(f"{ADMIN}/fonts", json={"name": "字體", "sort": -999_999_999}, headers=admin).get_json()["id"]
+    for bad in (1_000_000_000, 99_999_999_999, "5", 1.5, True, None):
+        for resp in (diary.patch(f"{ADMIN}/fonts/{font_id}", json={"sort": bad}, headers=admin),
+                     diary.post(f"{ADMIN}/fonts", json={"name": "字體", "sort": bad}, headers=admin)):
+            assert resp.status_code == 400 and resp.get_json()["code"] == "invalid", bad
+    assert [f["sort"] for f in diary.get(f"{ADMIN}/fonts", headers=admin).get_json()["fonts"]] == [-999_999_999]
+
+
 # The statement the CNS11643 font site asks products to show for its fonts.
 KAI_SOURCE = "來源：數位發展部，CNS11643中文標準交換碼全字庫網站，https://www.cns11643.gov.tw"
 # What app versions from before the attribution key read from each published font.
@@ -269,6 +279,14 @@ def test_admin_feedback_management(diary):
                       headers=admin).get_json() == {"deleted": 1}
 
 
+def test_a_page_past_the_end_is_empty_however_large(diary):
+    assert diary.post(FEEDBACK, json=_feedback(), headers=pass_for()).status_code == 201
+    admin = admin_headers(diary)
+    for page in ("2", "9" * 22):
+        resp = diary.get(f"{ADMIN}/feedback?page={page}", headers=admin)
+        assert resp.status_code == 200 and resp.get_json()["total"] == 1 and resp.get_json()["items"] == []
+
+
 # ── Admin sign-in and admins ──────────────────────────────────
 
 def test_admin_routes_need_an_admin_session(diary):
@@ -287,6 +305,20 @@ def test_admins_add_remove_and_revocation(diary):
     assert diary.delete(f"{ADMIN}/admins/second@example.com", headers=admin).status_code == 200
     assert diary.get(f"{ADMIN}/me", headers=second).status_code == 401
     assert diary.delete(f"{ADMIN}/admins/admin@example.com", headers=admin).status_code == 400
+
+
+def test_the_first_admin_is_not_added_again_and_never_offered_for_removal(diary):
+    from apps.all_mo_diary import db
+
+    admin = admin_headers(diary)
+    resp = diary.post(f"{ADMIN}/admins", json={"email": "Admin@example.com"}, headers=admin)
+    assert resp.status_code == 400 and "已經是" in resp.get_json()["error"]
+    # Already in the table when the settings came to name them the first admin.
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO admins (email) VALUES ('admin@example.com')")
+    listed = diary.get(f"{ADMIN}/admins", headers=admin).get_json()["admins"]
+    assert [(a["email"], a["fixed"]) for a in listed] == [("admin@example.com", True)]
 
 
 def test_app_config_validation(diary):

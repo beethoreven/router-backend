@@ -7,6 +7,7 @@ import contextlib
 import gzip
 import threading
 import time
+from datetime import datetime, timezone
 
 import pytest
 from flask import abort, request
@@ -206,6 +207,22 @@ def test_the_admin_list_is_read_once_and_again_after_a_change(monkeypatch):
     later = time.monotonic() + admin_auth.LIST_MAX_AGE_SECONDS + 1
     monkeypatch.setattr(admin_auth.time, "monotonic", lambda: later)
     assert auth.may_sign_in("c@example.com")
+
+
+def test_the_first_admin_is_never_offered_for_removal():
+    class Rows(list):
+        execute = lambda self, *_: None
+        fetchall = lambda self: list(self)
+
+    def listed(first, *emails):
+        added = datetime(2026, 12, 28, tzinfo=timezone.utc)
+        rows = Rows((email, "", added, "") for email in emails)
+        return [(a["email"], a["fixed"]) for a in admin_auth.AdminList(first_admin=lambda: first).list_all(rows)]
+
+    assert listed("a@example.com", "b@example.com") == [("a@example.com", True), ("b@example.com", False)]
+    # Already in the table when the settings came to name them: one row, and it can't be removed either.
+    assert listed("a@example.com", "b@example.com", "a@example.com") == [("b@example.com", False), ("a@example.com", True)]
+    assert listed("", "b@example.com") == [("b@example.com", False)]
 
 
 # ── rejections ──

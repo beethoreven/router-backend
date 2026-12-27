@@ -113,7 +113,13 @@ def revoke_all():
     if not revoke_attempts.try_take(claims["sub"]):
         rejections.note("revoke-all attempts")
         return _error(429, "daily_limit", "今天的操作次數已達上限，明天會自動恢復")
-    passes.revoke(claims["sub"])
+    try:
+        passes.revoke(claims["sub"])
+    except Exception:
+        # Nothing was signed out, so it must not use up one of the day's: someone who lost a phone would
+        # have to wait until tomorrow because the database was away for a moment.
+        revoke_attempts.give_back(claims["sub"])
+        raise
     return jsonify({"status": "ok"})
 
 

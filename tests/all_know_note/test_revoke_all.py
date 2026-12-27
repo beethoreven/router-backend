@@ -100,6 +100,23 @@ def test_revoking_is_capped_per_account_per_day(client):
     assert client.post(f"{P}/session/revoke-all", headers=_sign_in(client, "u2")).status_code == 200
 
 
+def test_a_revoke_the_database_did_not_take_uses_no_attempt(client, monkeypatch):
+    from apps.all_know_note import db, routes
+
+    asking = _sign_in(client)
+    assert _check(client, asking).status_code == 200
+
+    def down(*_a, **_k):
+        import psycopg
+        raise psycopg.OperationalError("down")
+
+    with monkeypatch.context() as m:
+        m.setattr(db.database, "connection", down)
+        for _ in range(routes.REVOKE_ATTEMPTS_PER_DAY):
+            assert client.post(f"{P}/session/revoke-all", headers=asking).status_code == 503
+    assert client.post(f"{P}/session/revoke-all", headers=asking).status_code == 200
+
+
 def test_a_google_token_from_before_the_revoke_can_not_sign_back_in(client, monkeypatch):
     """A Google ID token still in another phone's memory (issued before the revoke) gets no pass; signing
     in again for real (Google issues a new token) works."""
