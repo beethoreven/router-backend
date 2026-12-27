@@ -25,6 +25,8 @@ NAME_MAX = 40
 # Room for a copyright line, a licence name and an address, or for the three-line attribution notice
 # of the Open Government Data License.
 ATTRIBUTION_MAX = 500
+# Nine digits always fit the INTEGER column; a number past it would fail at the write.
+SORT_MAX = 999_999_999
 _COLUMNS = ("id", "name", "sort", "disabled", "licensed", "attribution", "file_name", "download_url",
             "download_bytes", "download_sha256", "font_bytes", "font_sha256", "published", "updated_at")
 
@@ -63,11 +65,15 @@ def _attribution(value) -> str:
     return value.strip()
 
 
+def _sort(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or abs(value) > SORT_MAX:
+        raise FontError("排序要是整數，最多 9 位數")
+    return value
+
+
 def create(cur, data: dict) -> int:
     name = _name(data.get("name"))
-    sort = data.get("sort", 0)
-    if isinstance(sort, bool) or not isinstance(sort, int):
-        raise FontError("排序要是整數")
+    sort = _sort(data.get("sort", 0))
     attribution = _attribution(data.get("attribution", ""))
     cur.execute("INSERT INTO fonts (name, sort, licensed, attribution) VALUES (%s, %s, %s, %s) RETURNING id",
                 (name, sort, bool(data.get("licensed", False)), attribution))
@@ -79,9 +85,7 @@ def update(cur, font_id: int, data: dict) -> bool:
     if "name" in data:
         fields["name"] = _name(data["name"])
     if "sort" in data:
-        if isinstance(data["sort"], bool) or not isinstance(data["sort"], int):
-            raise FontError("排序要是整數")
-        fields["sort"] = data["sort"]
+        fields["sort"] = _sort(data["sort"])
     if "attribution" in data:
         fields["attribution"] = _attribution(data["attribution"])
     for key in ("disabled", "licensed"):

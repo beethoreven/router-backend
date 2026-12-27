@@ -243,6 +243,16 @@ def test_font_name_validation(client):
     assert client.post(f"{ADMIN}/fonts", json={"name": "字" * 41}, headers=admin).status_code == 400
 
 
+def test_font_sort_is_a_whole_number_of_at_most_nine_digits(client):
+    admin = admin_headers(client)
+    font_id = client.post(f"{ADMIN}/fonts", json={"name": "字體", "sort": -999_999_999}, headers=admin).get_json()["id"]
+    for bad in (1_000_000_000, 99_999_999_999, "5", 1.5, True, None):
+        for resp in (client.patch(f"{ADMIN}/fonts/{font_id}", json={"sort": bad}, headers=admin),
+                     client.post(f"{ADMIN}/fonts", json={"name": "字體", "sort": bad}, headers=admin)):
+            assert resp.status_code == 400 and resp.get_json()["code"] == "invalid", bad
+    assert [f["sort"] for f in client.get(f"{ADMIN}/fonts", headers=admin).get_json()["fonts"]] == [-999_999_999]
+
+
 # The statement the CNS11643 font site asks products to show for its fonts.
 KAI_SOURCE = "來源：數位發展部，CNS11643中文標準交換碼全字庫網站，https://www.cns11643.gov.tw"
 # What app versions from before the attribution key read from each published font.
@@ -473,6 +483,14 @@ def test_admin_feedback_management(client):
                       headers=admin).get_json() == {"deleted": 1}
 
 
+def test_a_page_past_the_end_is_empty_however_large(client):
+    assert client.post(FEEDBACK, json=_feedback(), headers=pass_for()).status_code == 201
+    admin = admin_headers(client)
+    for page in ("2", "9" * 22):
+        resp = client.get(f"{ADMIN}/feedback?page={page}", headers=admin)
+        assert resp.status_code == 200 and resp.get_json()["total"] == 1 and resp.get_json()["items"] == []
+
+
 # ── Admin sign-in and admins ──────────────────────────────────
 
 def test_admin_routes_need_an_admin_session(client):
@@ -491,6 +509,20 @@ def test_admins_add_remove_and_revocation(client):
     assert client.delete(f"{ADMIN}/admins/second@example.com", headers=admin).status_code == 200
     assert client.get(f"{ADMIN}/me", headers=second).status_code == 401
     assert client.delete(f"{ADMIN}/admins/admin@example.com", headers=admin).status_code == 400
+
+
+def test_the_first_admin_is_not_added_again_and_never_offered_for_removal(client):
+    from apps.all_know_note import db
+
+    admin = admin_headers(client)
+    resp = client.post(f"{ADMIN}/admins", json={"email": "Admin@example.com"}, headers=admin)
+    assert resp.status_code == 400 and "已經是" in resp.get_json()["error"]
+    # Already in the table when the settings came to name them the first admin.
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO admins (email) VALUES ('admin@example.com')")
+    listed = client.get(f"{ADMIN}/admins", headers=admin).get_json()["admins"]
+    assert [(a["email"], a["fixed"]) for a in listed] == [("admin@example.com", True)]
 
 
 def test_admin_session_ends_180_days_after_sign_in_even_when_in_use(client):

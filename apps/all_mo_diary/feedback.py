@@ -87,12 +87,16 @@ def list_page(cur, filters: dict, page: int, per_page: int = 50) -> dict:
     clause = f"WHERE {' AND '.join(where)}" if where else ""
     cur.execute(f"SELECT count(*) FROM feedback {clause}", args)
     total = int(cur.fetchone()[0])
-    cur.execute(
-        f"SELECT {', '.join(_LIST_COLUMNS)} FROM feedback {clause} ORDER BY received_at DESC LIMIT %s OFFSET %s",
-        (*args, per_page, max(page - 1, 0) * per_page),
-    )
+    offset = max(page - 1, 0) * per_page
+    rows = []
+    if offset < total:  # 超過最後一頁就不用查;數字太大時 Postgres 也不收
+        cur.execute(
+            f"SELECT {', '.join(_LIST_COLUMNS)} FROM feedback {clause} ORDER BY received_at DESC LIMIT %s OFFSET %s",
+            (*args, per_page, offset),
+        )
+        rows = cur.fetchall()
     items = []
-    for r in cur.fetchall():
+    for r in rows:
         item = dict(zip(_LIST_COLUMNS, r))
         item["id"] = str(item["id"])
         item["received_at"] = item["received_at"].isoformat()

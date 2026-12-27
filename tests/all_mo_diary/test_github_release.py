@@ -84,6 +84,17 @@ def test_not_configured():
     assert exc.value.status == 503
 
 
+@pytest.mark.parametrize("step", ["get", "post"])
+def test_github_out_of_reach_is_a_502_at_either_step(fake_github, monkeypatch, step):
+    def offline(*_a, **_k):
+        raise github_release.requests.ConnectionError("offline")
+
+    monkeypatch.setattr(github_release.requests, step, offline)
+    with pytest.raises(github_release.UploadError) as exc:
+        _upload(gzip.compress(b"OTTO"))
+    assert exc.value.status == 502 and "GitHub" in str(exc.value)
+
+
 def test_real_http_request_has_one_plain_content_length(monkeypatch):
     """Against a real HTTP server (not a mocked requests): GitHub drops a request that carries both
     Content-Length and Transfer-Encoding, which is what the first real upload did."""

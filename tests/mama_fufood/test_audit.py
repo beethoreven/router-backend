@@ -209,6 +209,13 @@ def test_requests_without_an_identity_do_not_touch_the_database(client, db, monk
     assert opened == []
 
 
+def test_signing_out_is_recorded_once_and_only_for_a_live_session(client, admin_token):
+    leaving = admin_headers(_login(client, "admin-sub", "admin@example.com"))
+    assert client.post("/api/admin/logout", headers=leaving).status_code == 200
+    assert client.post("/api/admin/logout", headers=leaving).status_code == 200  # 那張 session 已經失效
+    assert _brief(_rows(client, admin_token)).count(("admin@example.com", "admin.logout", "", "ok")) == 1
+
+
 def test_opening_a_feedback_report_is_recorded_without_the_address(client, admin_token):
     fid = str(uuid.uuid4())
     report = {"id": fid, "kind": "suggestion", "description": "月曆可以放大一點嗎",

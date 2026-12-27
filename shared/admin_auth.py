@@ -215,10 +215,12 @@ class AdminList:
         return cur.fetchone() is not None
 
     def list_all(self, cur) -> list[dict]:
-        cur.execute(f"SELECT email, note, created_at, created_by FROM {self.table} ORDER BY created_at")
-        rows = [{"email": e, "note": n, "created_at": c.isoformat(), "created_by": b, "fixed": False}
-                for e, n, c, b in cur.fetchall()]
+        """fixed: set by the environment, so it can't be removed here and must not be offered for removal. The
+        first admin can have a row too, added before the settings came to name them."""
         first = self._first_admin()
+        cur.execute(f"SELECT email, note, created_at, created_by FROM {self.table} ORDER BY created_at")
+        rows = [{"email": e, "note": n, "created_at": c.isoformat(), "created_by": b, "fixed": e == first}
+                for e, n, c, b in cur.fetchall()]
         if first and all(r["email"] != first for r in rows):
             rows.insert(0, {"email": first, "note": "第一位管理員（環境變數）",
                             "created_at": None, "created_by": "", "fixed": True})

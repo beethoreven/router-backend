@@ -115,7 +115,12 @@ def revoke_all():
     if not revoke_attempts.try_take(claims["sub"]):
         rejections.note("登出所有裝置次數過多")
         return _error(429, "daily_limit", "今天的操作次數已達上限，明天會自動恢復")
-    passes.revoke(claims["sub"])
+    try:
+        passes.revoke(claims["sub"])
+    except Exception:
+        # 沒有登出任何裝置,就不能算一次:不然資料庫斷線一下子,掉了手機的人就得等到明天才能再按。
+        revoke_attempts.give_back(claims["sub"])
+        raise
     return jsonify({"status": "ok"})
 
 
