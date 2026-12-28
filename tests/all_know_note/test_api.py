@@ -191,6 +191,18 @@ def test_publishing_while_a_font_is_being_deleted_leaves_it_out(client):
     assert [f["id"] for f in release["content"]["fonts"]] == [kept], "the release never lists a deleted font"
 
 
+def test_the_console_gets_the_time_of_publishing_and_the_app_does_not(client):
+    """The version is a UTC time stamp; the console shows the time in Taipei next to it."""
+    from datetime import datetime, timedelta
+
+    admin = admin_headers(client)
+    _font_with_file(client, admin, "字體")
+    assert client.post(f"{ADMIN}/fonts/publish", headers=admin).status_code == 200
+    at = datetime.fromisoformat(client.get(f"{ADMIN}/fonts", headers=admin).get_json()["release"]["published_at"])
+    assert at.tzinfo is not None and abs(datetime.now(at.tzinfo) - at) < timedelta(minutes=1)
+    assert set(_check(client).get_json()["fonts"]) == {"status", "version", "content"}, "the app gets what it always has"
+
+
 def test_a_font_deleted_during_its_upload_leaves_no_file_behind(client, monkeypatch):
     from apps.all_know_note import db, github_release
 
@@ -548,6 +560,13 @@ def test_app_config_validation(client):
     assert client.put(f"{ADMIN}/app-config", json={"update_url": "http://x"}, headers=admin).status_code == 400
     ok = client.put(f"{ADMIN}/app-config", json={"announcement": "週末維護"}, headers=admin)
     assert ok.status_code == 200 and ok.get_json()["announcement"] == "週末維護"
+
+
+@pytest.mark.parametrize("key, name, limit", [("force_reason", "強制更新的原因", 300), ("update_url", "更新連結", 500),
+                                              ("announcement", "公告", 300)])
+def test_app_config_text_that_is_too_long_is_refused_by_its_name_on_the_page(client, key, name, limit):
+    resp = client.put(f"{ADMIN}/app-config", json={key: "字" * (limit + 1)}, headers=admin_headers(client))
+    assert resp.status_code == 400 and resp.get_json()["error"] == f"「{name}」要是 {limit} 字以內的文字"
 
 
 def test_a_failed_cache_reload_is_reported_not_taken_for_a_failed_save(client, monkeypatch):

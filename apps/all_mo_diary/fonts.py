@@ -126,9 +126,9 @@ def delete(cur, font_id: int) -> None:
 
 
 def latest_release(cur) -> dict | None:
-    cur.execute("SELECT version, content FROM font_releases ORDER BY version DESC LIMIT 1")
+    cur.execute("SELECT version, content, published_at FROM font_releases ORDER BY version DESC LIMIT 1")
     r = cur.fetchone()
-    return {"version": r[0], "content": r[1]} if r else None
+    return {"version": r[0], "content": r[1], "published_at": r[2].isoformat()} if r else None
 
 
 def publish(cur, by: str) -> dict:

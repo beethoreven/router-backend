@@ -158,11 +158,13 @@ def _next_sort(cur, table: str, where: str = "", args: tuple = ()) -> int:
 
 
 def _publish_lock(cur, dataset: str) -> None:
-    """發布與刪除草稿排隊(同一個資料集;交易結束才放開)。
+    """發布、刪除草稿與修改單位排隊(同一個資料集;交易結束才放開)。
 
     不排隊的話:刪除先看到「還沒發布」,發布在這時把它放進新版本並標成已發布,刪除接著把它刪掉;
     或者刪除在發布讀完草稿之後才完成,新版本裡就有一個資料表已經沒有的項目。兩種都會讓下一次發布
-    少掉一個已經發出去的 ID(ID 不可刪,App 也會拒收 ID 消失的資料)。"""
+    少掉一個已經發出去的 ID(ID 不可刪,App 也會拒收 ID 消失的資料)。
+    單位:兩位管理員同時各設一個預設,兩邊都只看到原本的那個,最後會有兩個預設;一位設成預設、另一位
+    同時停用或刪除同一個,最後預設是停用的,或一個都沒有。"""
     cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"mama-fufood:publish:{dataset}",))
 
 
@@ -257,6 +259,7 @@ def create_unit(cur, data: dict) -> int:
 
 
 def update_unit(cur, unit_id: int, data: dict) -> None:
+    _publish_lock(cur, "units")
     _require(cur, "units", unit_id, "單位")
     cur.execute("SELECT is_default, disabled FROM units WHERE id = %s", (unit_id,))
     is_default, disabled = cur.fetchone()
@@ -319,7 +322,9 @@ def publish(cur, dataset: str, by: str) -> str:
         " VALUES (%s, %s, %s, %s, %s)",
         (dataset, version, FORMAT_VERSION[dataset], Jsonb(content), by),
     )
-    tables = ("food_groups", "foods") if dataset == "food_list" else ("units",)
-    for table in tables:
-        cur.execute(f"UPDATE {table} SET published = true WHERE NOT published")
+    tables = {"food_groups": "groups", "foods": "foods"} if dataset == "food_list" else {"units": "units"}
+    for table, key in tables.items():
+        # 只標記這個版本裡有的:草稿讀完之後別人才新增的沒有發布出去,之後還要能刪除。
+        cur.execute(f"UPDATE {table} SET published = true WHERE id = ANY(%s) AND NOT published",
+                    ([item["id"] for item in content[key]],))
     return version
