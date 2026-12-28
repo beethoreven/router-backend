@@ -235,3 +235,20 @@ def test_too_many_plans_at_once_answer_busy_without_spending_quota(client, googl
         for _ in range(routes.PLAN_AT_ONCE):
             routes.plan_slots.release()
     assert client.post("/api/plan", json=body()).status_code == 200
+
+
+def test_total_walk_includes_walking_to_the_stations(google):
+    out = planner.plan(snapshot(), request(["od:1"], modes=("bus",)), now=NOW)
+    rides = [s for item in out["timeline"] if item["type"] == "leg" for s in item["segments"]]
+    assert out["status"] == "ok" and {s["mode"] for s in rides} == {"transit"}
+    assert out["summary"]["walk_m"] == sum(s["transit"]["walk_m"] for s in rides) > 0
+
+
+def test_a_day_without_a_holiday_calendar_is_said_out_loud(google):
+    from apps.way_for_fun import hours
+
+    def notes(holidays):
+        return planner.plan(snapshot(holidays=holidays), request(["od:1"]), now=NOW)["notes"]
+
+    assert hours.NOTE_NO_CALENDAR in notes({})
+    assert hours.NOTE_NO_CALENDAR not in notes({SATURDAY: (True, "")})

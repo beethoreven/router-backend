@@ -472,6 +472,8 @@ def recommend(snapshot: dict, req: Request, *, now: datetime | None = None,
     candidates = gather(snapshot, req, google_found, radius_m)
 
     public_holiday = cache.is_public_holiday(snapshot, req.day)
+    if public_holiday is None:
+        notes.append(hours.NOTE_NO_CALENDAR)
     unsuitable, closed, pool = [], [], []
     for c in candidates:
         extra = c.google.facilities if c.google else ()

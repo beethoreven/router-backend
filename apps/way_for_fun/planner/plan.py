@@ -23,7 +23,7 @@ from urllib.parse import quote
 from shared import timeutil
 from shared.payload import PayloadError
 
-from .. import age, config, geo, inputs, modes as modes_mod, sources
+from .. import age, cache, config, geo, hours, inputs, modes as modes_mod, sources
 from ..google_maps import routing
 from ..google_maps.client import Deadline, GoogleError, parallel
 from . import diagnose, routine as routine_mod, search as search_mod, stops as stops_mod
@@ -193,8 +193,10 @@ def timeline(plan: Plan, stops: dict[int, Stop], points, table: TravelTable, ver
     return items
 
 
-def summary(plan: Plan) -> dict:
+def summary(plan: Plan, verified: dict | None = None) -> dict:
+    """verified：已確認的路段。搭車那幾段走到車站、轉乘的步行只有確認過的才知道多遠，一起算進總步行。"""
     walk = sum(s.meters for leg in plan.legs for s in leg.segments if s.mode == WALK)
+    walk += sum(transit_details(c.route)["walk_m"] for c in (verified or {}).values() if c.route is not None)
     return {"depart": fmt(plan.depart), "home": fmt(plan.home), "travel_minutes": plan.travel,
             "limit_minutes": LIMIT_MINUTES, "remaining_minutes": LIMIT_MINUTES - plan.travel,
             "walk_m": walk, "wait_minutes": plan.wait, "score": plan.score}
@@ -242,6 +244,8 @@ def plan(snapshot: dict, req: PlanRequest, *, now: datetime | None = None,
     table = build_table(points, req.modes, departure, deadline)
 
     notes = [NOTE_DISCLAIMER]
+    if cache.is_public_holiday(snapshot, req.day) is None:
+        notes.append(hours.NOTE_NO_CALENDAR)
     if (req.day - today).days >= 7 and any(s.google_content for s in stops.values()):
         notes.append(NOTE_FAR_DATE)
     if any(s.hours_source == "assumed" for s in stops.values()):
@@ -291,7 +295,7 @@ def plan(snapshot: dict, req: PlanRequest, *, now: datetime | None = None,
     return {
         **base,
         "status": "ok",
-        "summary": summary(best),
+        "summary": summary(best, verified),
         "timeline": timeline(best, stops, points, table, verified),
         "routine_items": best.routine,
         "pin": pin_of(best, stops),

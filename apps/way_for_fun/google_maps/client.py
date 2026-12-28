@@ -20,6 +20,7 @@ from typing import Callable, TypeVar
 from urllib.parse import urlparse
 
 import requests
+from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
 
 from .. import config, google_budget
 
@@ -47,8 +48,8 @@ class GoogleError(Exception):
 class Deadline:
     """一個請求的所有 Google 呼叫共用的時限，也記下這個請求已經有幾個呼叫被 Google 計費。
 
-    billed：Google 回了 200 的呼叫數（失敗的呼叫不計費）。routes.py 用它決定出錯時要不要把每日額度
-    還回去：已經花了 Google 的錢就不還，不然出錯的請求可以無限次花錢。
+    billed：Google 回了 200、或送出去卻沒有等到回答的呼叫數（明白回答失敗的不計費）。routes.py 用它決定
+    出錯時要不要把每日額度還回去：可能已經花了 Google 的錢就不還，不然出錯的請求可以無限次花錢。
     ★ 請求結束（回應或出錯）時一定要 close()：時間到只是不等了，排在共用執行緒池裡、還沒開始的呼叫
       仍會被執行。close() 之後 call() 一律不送；close() 當下還在路上的呼叫算「可能已計費」，不還額度。"""
 
@@ -135,6 +136,14 @@ def billing_unit(url: str, field_mask: str, body: dict | None) -> tuple[str | No
     raise ValueError(f"unknown Google API: {path}")
 
 
+def _never_sent(exc: requests.RequestException) -> bool:
+    """連線沒有建立起來，請求確定沒有送到 Google。其他的（等不到回答、中途斷線）不知道有沒有計費。"""
+    if isinstance(exc, (requests.ConnectTimeout, requests.exceptions.SSLError)):
+        return True
+    reason = getattr(exc.args[0], "reason", None) if exc.args else None
+    return isinstance(reason, (NewConnectionError, ConnectTimeoutError))
+
+
 def call(method: str, url: str, *, field_mask: str, deadline: Deadline, body: dict | None = None,
          params: dict | None = None):
     remaining = deadline.remaining()
@@ -157,20 +166,22 @@ def call(method: str, url: str, *, field_mask: str, deadline: Deadline, body: di
         if sku is not None:
             google_budget.budget.settle(month, sku, units, billed=False)
         raise
-    status = None
+    billed = False
     try:
         status, data = send(method, url, headers=headers, body=body, params=params,
                             timeout=min(float(cfg.google_timeout_seconds), remaining))
-    except requests.Timeout:
-        log.warning("[way-for-fun] Google %s timed out", _api_name(url))
-        raise GoogleError("timeout") from None
+        billed = status == 200
     except requests.RequestException as exc:
-        log.warning("[way-for-fun] Google %s failed: %s", _api_name(url), type(exc).__name__)
-        raise GoogleError("network") from None
+        # ★ 沒有等到回答，不代表 Google 沒有計費：確定沒送出去的才不算。寧可少用一點，也不要超過免費額度。
+        billed = not _never_sent(exc)
+        timed_out = isinstance(exc, requests.Timeout)
+        log.warning("[way-for-fun] Google %s %s", _api_name(url),
+                    "timed out" if timed_out else f"failed: {type(exc).__name__}")
+        raise GoogleError("timeout" if timed_out else "network") from None
     finally:
-        deadline.end_call(billed=status == 200)
+        deadline.end_call(billed=billed)
         if sku is not None:
-            google_budget.budget.settle(month, sku, units, billed=status == 200)
+            google_budget.budget.settle(month, sku, units, billed=billed)
     if status != 200:
         google_status = ""
         if isinstance(data, dict) and isinstance(data.get("error"), dict):

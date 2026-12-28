@@ -5,7 +5,8 @@
 （使用者的決定：每個月 $0）。金鑰外流則由 Google Cloud 上的 IP 限制和每日配額擋。
 
 - 計數依 Google 的帳單月份（太平洋時間）。每個 SKU 的單位：Route Matrix 是元素數，其他是呼叫次數。
-- 送出前先預留（reserve），Google 回 200 才算用掉；失敗就還回去。預留在鎖裡做，同時進來的請求
+- 送出前先預留（reserve），Google 回 200 就算用掉；回答失敗就還回去。送出去卻沒有等到回答的（逾時、
+  斷線）不知道 Google 有沒有計費，也算用掉（google_maps/client.py）。預留在鎖裡做，同時進來的請求
   不會一起超過上限。
 - 計數存在資料庫（google_usage），重新部署不會歸零。程序裡只在記憶體累加，每個請求結束後由背景
   執行緒寫回（flush），不讓回應等資料庫。寫回失敗的留著，下次一起寫。
@@ -19,8 +20,10 @@ from __future__ import annotations
 
 import logging
 import threading
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
+
+from shared import timeutil
 
 from . import db
 
@@ -62,6 +65,12 @@ def billing_month(now: datetime | None = None) -> date:
     return date(local.year, local.month, 1)
 
 
+def resets_at(month: date) -> datetime:
+    """下一個帳單月份開始的台北時間。太平洋時間 1 日零點，在台灣是同一天的下午四點（美國夏令時間是三點）。"""
+    first = (month + timedelta(days=31)).replace(day=1)
+    return datetime(first.year, first.month, 1, tzinfo=BILLING_TZ).astimezone(timeutil.TAIPEI)
+
+
 class Budget:
     def __init__(self, *, month=billing_month, load=None, save=None):
         self._month_fn = month
@@ -88,6 +97,9 @@ class Budget:
         self.used = dict(used)
         self.reserved = {}
         self.unsaved = {}
+
+    def resets_at(self) -> datetime:
+        return resets_at(self._month_fn())
 
     def remaining(self, sku: str) -> int:
         with self._lock:
@@ -122,25 +134,36 @@ class Budget:
                 self.unsaved[sku] = self.unsaved.get(sku, 0) + units
 
     def flush(self) -> None:
-        """把還沒寫回的數字寫進資料庫。失敗就留著下次寫。"""
-        if not self._flush_lock.acquire(blocking=False):
-            return
-        try:
-            with self._lock:
-                month, pending = self.month, dict(self.unsaved)
-                self.unsaved = {}
-            if not pending or month is None:
-                return
+        """把還沒寫回的數字寫進資料庫。失敗就留著下次寫。
+
+        ★ 一次只有一個在寫。寫的時候別的請求也結束了，它的 flush 會直接放棄，所以放開鎖之後要再看一次有沒有
+          新的：不看的話，那些數字要等到下一個請求才寫，程序在那之前重新啟動就不見了。"""
+        while self._flush_lock.acquire(blocking=False):
             try:
-                self._save_fn(month, pending)
-            except Exception as exc:
-                log.warning("[way-for-fun] google budget save failed: %s", type(exc).__name__)
-                with self._lock:
-                    if self.month == month:
-                        for sku, n in pending.items():
-                            self.unsaved[sku] = self.unsaved.get(sku, 0) + n
-        finally:
-            self._flush_lock.release()
+                saved = self._write_unsaved()
+            finally:
+                self._flush_lock.release()
+            with self._lock:
+                if not saved or not self.unsaved:
+                    return
+
+    def _write_unsaved(self) -> bool:
+        """寫一次。寫失敗回 False，數字留著下次寫。"""
+        with self._lock:
+            month, pending = self.month, dict(self.unsaved)
+            self.unsaved = {}
+        if not pending or month is None:
+            return True
+        try:
+            self._save_fn(month, pending)
+        except Exception as exc:
+            log.warning("[way-for-fun] google budget save failed: %s", type(exc).__name__)
+            with self._lock:
+                if self.month == month:
+                    for sku, n in pending.items():
+                        self.unsaved[sku] = self.unsaved.get(sku, 0) + n
+            return False
+        return True
 
     def flush_in_background(self) -> None:
         with self._lock:
