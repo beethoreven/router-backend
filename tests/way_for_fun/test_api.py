@@ -148,6 +148,15 @@ def test_one_ip_is_limited_per_minute_then_blocked_without_affecting_others(clie
     assert client.post("/api/geo/autocomplete", json=body, headers=_from("5.5.5.6")).status_code == 200
 
 
+def test_rate_limited_answers_say_how_long_to_wait(client, fake_google):
+    body = {"input": "台北", "session_token": TOKEN}
+    for _ in range(40):
+        client.post("/api/geo/autocomplete", json=body, headers=_from("5.5.5.5"))
+    over = [client.post("/api/geo/autocomplete", json=body, headers=_from("5.5.5.5")).get_json()["error"]
+            for _ in range(3)]
+    assert over == ["請求太頻繁了，請等 1 分鐘再試"] * 2 + ["請求太頻繁了，請等 10 分鐘再試"]
+
+
 def test_a_forged_forwarded_for_does_not_escape_the_ip_limit(client, fake_google):
     body = {"input": "台北", "session_token": TOKEN}
     codes = [client.post("/api/geo/autocomplete", json=body,

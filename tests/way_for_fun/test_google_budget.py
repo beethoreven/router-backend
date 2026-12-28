@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
-from datetime import date
+import threading
+from datetime import date, datetime
 
 import pytest
+import requests
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from tests.way_for_fun.conftest import ENV, PrefixedClient
 
@@ -97,6 +100,53 @@ def test_failed_save_is_kept_for_the_next_flush():
     assert calls == [{"autocomplete": 1}, {"autocomplete": 2}]
 
 
+def test_what_finishes_during_a_save_is_saved_right_after():
+    """兩個請求差不多同時結束：第二個不能等到下一個請求才寫，程序可能在那之前重新啟動。"""
+    saving, go, saved = threading.Event(), threading.Event(), []
+
+    def slow(month, pending):
+        saving.set()
+        assert go.wait(5)
+        saved.append(dict(pending))
+
+    b, _ = _budget(save=slow)
+    b.settle(b.reserve("autocomplete", 1), "autocomplete", 1, billed=True)
+    first = threading.Thread(target=b.flush)
+    first.start()
+    assert saving.wait(5)
+    b.settle(b.reserve("matrix_elements", 30), "matrix_elements", 30, billed=True)
+    b.flush()                       # 第一個還在寫：馬上回來，不等
+    go.set()
+    first.join(5)
+    assert saved == [{"autocomplete": 1}, {"matrix_elements": 30}] and b.unsaved == {}
+
+
+@pytest.mark.parametrize("failure, used, quota", [
+    (requests.ReadTimeout(), {"autocomplete": 1}, 1),
+    (requests.ConnectionError("Connection aborted."), {"autocomplete": 1}, 1),
+    # 連線沒有建立起來：確定沒有送到 Google
+    (requests.ConnectTimeout(), {}, 0),
+    (requests.ConnectionError(MaxRetryError(None, "", NewConnectionError(None, "refused"))), {}, 0),
+])
+def test_a_call_without_an_answer_counts_as_used(client, fake_google, failure, used, quota):
+    from apps.way_for_fun import google_budget, routes
+
+    fake_google.failures = {"autocomplete": failure}
+    resp = client.post("/api/geo/autocomplete", json=BODY)
+    assert resp.status_code == 503 and resp.get_json()["code"] == "google_unavailable"
+    assert google_budget.budget.used == used and google_budget.budget.reserved == {"autocomplete": 0}
+    assert routes.autocomplete_quota.used(routes.SITE) == quota
+
+
+def test_the_reset_time_is_in_taipei_time():
+    from shared import timeutil
+
+    from apps.way_for_fun import google_budget
+
+    assert google_budget.resets_at(date(2026, 12, 1)) == datetime(2027, 1, 1, 16, 0, tzinfo=timeutil.TAIPEI)
+    assert google_budget.resets_at(date(2027, 3, 1)) == datetime(2027, 4, 1, 15, 0, tzinfo=timeutil.TAIPEI)   # 夏令時間
+
+
 def test_a_new_month_starts_from_what_the_database_says():
     months = iter([MONTH, MONTH, date(2027, 1, 1), date(2027, 1, 1)])
     loads = []
@@ -132,7 +182,8 @@ def test_used_up_month_answers_monthly_limit_without_calling_google_or_spending_
     monkeypatch.setitem(google_budget.LIMITS, "autocomplete", 0)
     resp = client.post("/api/geo/autocomplete", json=BODY)
     assert resp.status_code == 429 and resp.get_json()["code"] == "monthly_limit"
-    assert "下個月" in resp.get_json()["error"]
+    at = google_budget.budget.resets_at()
+    assert f"{at.month} 月 {at.day} 日 {at:%H:%M} 恢復" in resp.get_json()["error"]
     assert fake_google.calls == [] and routes.autocomplete_quota.used(routes.SITE) == 0
 
 

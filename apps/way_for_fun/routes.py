@@ -32,6 +32,7 @@ quota_exceeded、rate_limited、google_unavailable、data_unavailable、busy（�
 from __future__ import annotations
 
 import hmac
+import math
 import threading
 
 from flask import Flask, g, jsonify, request
@@ -95,7 +96,9 @@ def _google_unavailable():
 
 
 def _rate_limited(retry_after: int):
-    resp = jsonify({"error": "請求太頻繁了，請稍後再試", "code": "rate_limited"})
+    """★ 要寫出等多久：一直按會被封鎖 10 分鐘，只說「稍後」的話，會以為等一下就好而繼續按。"""
+    minutes = max(1, math.ceil((retry_after - 1) / 60))    # retry_after 是無條件進位再加一秒的
+    resp = jsonify({"error": f"請求太頻繁了，請等 {minutes} 分鐘再試", "code": "rate_limited"})
     resp.headers["Retry-After"] = str(retry_after)
     return resp, 429
 
@@ -132,7 +135,9 @@ def _check_ip_daily(kind: str):
 
 
 def _monthly_limit():
-    return _error("這個月的免費額度已經用完，下個月 1 日恢復", "monthly_limit", 429)
+    """★ 寫出台灣時間：Google 照太平洋時間換月，台灣時間 1 日早上還是上個月。"""
+    at = google_budget.budget.resets_at()
+    return _error(f"這個月的免費額度已經用完，{at.month} 月 {at.day} 日 {at:%H:%M} 恢復", "monthly_limit", 429)
 
 
 def _check_month(kind: str):

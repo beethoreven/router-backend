@@ -237,3 +237,10 @@ def test_a_failed_transit_check_marks_the_result_partial(google):
     google.failures = {"computeRoutes": (503, {"error": {"status": "UNAVAILABLE"}})}
     result = run(snapshot(*BASE), modes=("bus",))
     assert recommend.NOTE_VERIFY_FAILED in result["notes"] and result["partial"] is True
+
+
+def test_a_day_without_a_holiday_calendar_is_said_out_loud(google):
+    from apps.way_for_fun import hours
+
+    assert hours.NOTE_NO_CALENDAR in run(snapshot(*BASE))["notes"]
+    assert hours.NOTE_NO_CALENDAR not in run(snapshot(*BASE, holidays={SATURDAY: (True, "")}))["notes"]
