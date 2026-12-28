@@ -26,6 +26,7 @@ from shared.quota import DailyCounter
 from . import config
 from .db import connection as db_connection
 from .line_utils import client as line_client
+from .line_utils import events as line_events
 from .line_utils import handler as line_handler
 from .line_utils import ids as line_ids
 from .line_utils import images as line_images
@@ -174,6 +175,7 @@ def line_webhook():
       有已經處理成功的事件——重送會重新回覆一次，聊天室裡就會出現兩句
       一樣的話。失敗記 log，回 200。（new_app 的 500 handler 只接沒被接住的例外，
       這裡每個事件都自己接住了。）
+    ★ 就算都回 200，同一個事件還是可能送來不只一次，所以另外記著處理過哪些（line_utils/events.py）。
     """
     if not line_client.enabled():
         return jsonify({"error": "LINE 未設定", "code": "line_not_configured"}), 503
@@ -199,12 +201,14 @@ def line_webhook():
 
     # force：不看 Content-Type。簽章已經證明這包是 LINE 送的，沒有理由因為
     # 標頭寫法不同就把事件安靜地丟掉。
-    body = request.get_json(force=True, silent=True) or {}
-
-    events = body.get("events") or []
+    body = request.get_json(force=True, silent=True)
+    events = body.get("events") if isinstance(body, dict) else None
+    if not isinstance(events, list):
+        events = []
     if dry_run:
         return _dry_run(events)
 
+    events = [e for e in events if isinstance(e, dict) and line_events.first_time(e)]
     for event in events:
         try:
             _handle_line_event(event)
@@ -280,8 +284,8 @@ def _handle_line_event(event: dict, *, dry_run: bool = False) -> list:
 
     def reply(message) -> None:
         sent.append(message)
-        if not dry_run:
-            line_client.reply(reply_token, message)
+        if not dry_run and not line_client.reply(reply_token, message):
+            line_events.forget(event)
 
     text = line_handler.text_to_me(event)
     if text is None:
@@ -340,12 +344,21 @@ def line_image(token: str):
     來抓的是看訊息的那台裝置上的 LINE App，不會帶任何登入資訊。網址上的
     簽名證明這是 bot 自己回出去的（為什麼要擋，見 line_utils/images.py）。
     驗不過、或網址發出太久（images.MAX_AGE），一律 404。
+
+    ★ 畫不出來時（官方網站連不上）回的也是一張圖，寫明查不到、請稍後再問。回錯誤的話，使用者只會看到
+      一張壞掉的圖，分不出是自己打錯還是 bot 壞了。這張不能被留著，之後再打開要能看到走勢圖。
     """
     if not line_client.enabled():
         return jsonify({"error": "LINE 未設定", "code": "line_not_configured"}), 503
     spec = line_images.verify(token, line_client.channel_secret())
     started = time.perf_counter()
-    png = line_images.render(spec) if spec else None
+    try:
+        png = line_images.render(spec) if spec else None
+    except Exception as exc:  # noqa: BLE001 - 見上面「畫不出來時」
+        log.warning("走勢圖畫不出來（%s）：%s", spec, type(exc).__name__)
+        resp = current_app.response_class(line_images.unavailable(spec), mimetype="image/png")
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
     if png is None:
         return jsonify({"error": "網址無效", "code": "bad_image_url"}), 404
     # LINE 什麼時候、由誰來抓圖，官方文件沒寫，只能靠這一行 log 量。圖出不來的時候，這一行是唯一能分辨「沒來抓」與「畫太久」的線索。

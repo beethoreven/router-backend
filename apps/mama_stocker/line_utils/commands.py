@@ -12,12 +12,14 @@
     台積電 配息 3張
     台積電 走勢           五年走勢圖
 
-第一段有中文字就當名稱，全是英數字就當代號。
+第一段全是英數字就當代號（找不到再當名稱：有的公司名稱沒有中文字），其他的當名稱。
+全形的英文、數字、標點與空白都當成半形（見 clean）。
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
 
 # 解析結果的種類。
 PRICE = "price"
@@ -71,9 +73,21 @@ DIVIDEND_USAGE = """【查下次配息會領多少】
 台積電 配息 500股
 台積電 配息 3張"""
 
-_CJK = re.compile(r"[一-鿿]")
 _CODE = re.compile(r"[0-9A-Za-z]+")
-_HOLDING = re.compile(r"(\d+(?:\.\d+)?)(股|張)?")
+_NAME = re.compile(r"[0-9A-Za-z一-鿿]")
+# 後面的括號是格式說明裡的「（價值1千元的台積電）」：照著說明一字不差抄過來的，也要看得懂。
+_HOLDING = re.compile(r"(\d+(?:\.\d+)?)(股|張)?(?:\(.*\))?")
+# 金額、股數或張數最多一兆。更大的是打錯了；大到某個程度還會變成無限大，回出「inf 元」。
+_MAX_AMOUNT = 10 ** 12
+
+
+def clean(text: str) -> str:
+    """全形的英文、數字、標點與空白換成半形，去掉頭尾的空白。
+
+    中文輸入法打出來的常常是全形，看起來一樣，卻查不到。
+    ★ 要在 strip_mentions 之後做：LINE 給的位置是照原文算的。
+    """
+    return unicodedata.normalize("NFKC", text).strip()
 
 
 def parse(text: str) -> tuple[str, dict]:
@@ -91,12 +105,12 @@ def parse(text: str) -> tuple[str, dict]:
         return UNKNOWN, {}
 
     first = parts[0]
-    if _CJK.search(first):
-        # ★ 有中文字就當名稱，不要求「完全沒有英數字」：很多 ETF 的名稱帶數字
-        #   （元大台灣50、國泰20年美債、群益ESG投等債20+）。
-        symbol = {"name": first}
-    elif _CODE.fullmatch(first):
+    if _CODE.fullmatch(first):
         symbol = {"code": first.upper()}
+    elif _NAME.search(first):
+        # ★ 不要求「完全沒有英數字」：很多 ETF 的名稱帶數字（元大台灣50、國泰20年美債、
+        #   群益ESG投等債20+），有的公司名稱沒有中文字（後面帶 -KY 的）。
+        symbol = {"name": first}
     else:
         return UNKNOWN, {}
 
@@ -111,7 +125,7 @@ def parse(text: str) -> tuple[str, dict]:
     if action == "配息":
         m = _HOLDING.fullmatch(parts[2]) if len(parts) == 3 else None
         amount = float(m.group(1)) if m else 0
-        if amount <= 0:
+        if not 0 < amount <= _MAX_AMOUNT:
             return BAD_DIVIDEND, {"symbol": symbol}
         unit = m.group(2)
         if unit == "張":

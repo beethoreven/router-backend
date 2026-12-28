@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 import logging
 from statistics import median
+import unicodedata
 
 from . import clock, sources
 
@@ -35,32 +36,52 @@ class Symbol:
         return self.code.startswith("00")
 
 
-def _symbol(market: str, code: str, row: dict) -> Symbol:
-    return Symbol(code, row["name"], market)
+def _search(find) -> Symbol | None:
+    """在上市、上櫃的收盤表裡找；find(表) 回代號，沒有就是 None。
+
+    ★ 其中一張抓不到時照樣找另一張：代號與名稱兩邊不會重複，找到了就是它。都沒有找到時不能說沒有
+      這支股票——可能就在抓不到的那一張上——所以把那個錯拋出去。
+    """
+    failed: Exception | None = None
+    for market, table in (("tse", sources.twse_quotes), ("otc", sources.tpex_quotes)):
+        try:
+            rows = table()
+        except Exception as exc:  # noqa: BLE001 - 見上面，找不到才拋
+            failed = failed or exc
+            continue
+        code = find(rows)
+        if code is not None:
+            return Symbol(code, rows[code]["name"], market)
+    if failed is not None:
+        raise failed
+    return None
 
 
 def by_code(code: str) -> Symbol | None:
     code = code.upper()
-    for market, table in (("tse", sources.twse_quotes), ("otc", sources.tpex_quotes)):
-        row = table().get(code)
-        if row:
-            return _symbol(market, code, row)
-    return None
+    return _search(lambda rows: code if code in rows else None)
 
 
 def by_name(name: str) -> Symbol | None:
     """名稱要**完全符合**。「台積」不會找到台積電：寧可查不到，也不要替使用者猜、
-    回成另一支股票。"""
-    for market, table in (("tse", sources.twse_quotes), ("otc", sources.tpex_quotes)):
-        for code, row in table().items():
-            if row["name"] == name:
-                return _symbol(market, code, row)
-    return None
+    回成另一支股票。只有英文字母的大小寫、全形與半形不同的，算是同一個字。"""
+    def key(s: str) -> str:
+        return unicodedata.normalize("NFKC", s).upper()
+    wanted = key(name)
+
+    def find(rows: dict) -> str | None:
+        # 先比一模一樣的，幾乎都在這裡找到；表有一萬多列，不必每次都把每個名稱換算一遍。
+        for same in (lambda s: s == name, lambda s: key(s) == wanted):
+            for code, row in rows.items():
+                if same(row["name"]):
+                    return code
+        return None
+    return _search(find)
 
 
 # ── 現價 ─────────────────────────────────────────────────────────
 
-def price(sym: Symbol) -> tuple[bool, float | None, bool]:
+def price(sym: Symbol) -> tuple[bool, float, bool]:
     """(是不是盤中, 價格, 是不是用了非官方的備用來源)。
 
     盤中 = 現在是 9:00～13:30，而且行情資料的日期就是今天。假日與颱風假
@@ -73,11 +94,14 @@ def price(sym: Symbol) -> tuple[bool, float | None, bool]:
          「當前」就錯了，那種時候跳過。
       3. Yahoo 股市（非官方）。回覆裡要標出來，第三個值就是給 handler 判斷的。
     三個都不行就把官方即時行情的錯拋出去。慢一點、查不到都可以，數字一定要對。
+
+    ★ 官方有回答也不一定能用：沒有日期（或日期換了寫法）就不知道是不是今天的，不能說是盤中還是
+      收盤；沒有任何價格也一樣。這些都當作問不到，往下退。
     """
     try:
         rt = sources.realtime(sym.market, sym.code)
-        if not rt:
-            raise LookupError(f"即時行情沒有 {sym.code} 的資料")
+        if not rt or not rt["date"] or not (rt["last"] or rt["prev_close"]):
+            raise LookupError(f"即時行情沒有 {sym.code} 能用的資料")
     except Exception as exc:  # noqa: BLE001 - 往下退；都退不了就拋這個
         close = _closing_price(sym)
         if close is not None:
@@ -96,7 +120,7 @@ def price(sym: Symbol) -> tuple[bool, float | None, bool]:
     return (*_from_quote(rt), False)
 
 
-def _from_quote(rt: dict) -> tuple[bool, float | None]:
+def _from_quote(rt: dict) -> tuple[bool, float]:
     """即時行情（官方或 Yahoo，格式相同）→ (是不是盤中, 價格)。"""
     t = now()
     trading = rt["date"] == t.date() and _OPEN <= t.time() < _CLOSE
@@ -127,7 +151,7 @@ def _closing_price(sym: Symbol) -> float | None:
     row = table().get(sym.code)
     if not row or row.get("date") != latest:
         return None
-    return row.get("close")
+    return row.get("close") or None     # 0 不是價格
 
 
 # ── 配息 ─────────────────────────────────────────────────────────

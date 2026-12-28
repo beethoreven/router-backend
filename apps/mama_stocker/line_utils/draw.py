@@ -110,6 +110,21 @@ def trend_png(name: str, code: str, months: list[tuple[int, int, float | None]],
     d.text((x0 * s, (H - 26) * s), f"截至 {now:%Y/%m/%d %H:%M}・資料來源：證交所、櫃買中心",
            font=label, fill=INK_FAINT)
 
+    return _png(img)
+
+
+def notice_png(title: str, lines: list[str]) -> bytes:
+    """沒有圖可以畫時，用一張圖說明原因。跟走勢圖一樣寬，矮一點。"""
+    s = SCALE
+    img = Image.new("RGB", (W * s, (110 + 30 * len(lines)) * s), BG)
+    d = ImageDraw.Draw(img)
+    d.text((40 * s, 32 * s), title, font=_font(22, 700), fill=INK)
+    for i, line in enumerate(lines):
+        d.text((40 * s, (80 + 30 * i) * s), line, font=_font(17), fill=INK)
+    return _png(img)
+
+
+def _png(img: Image.Image) -> bytes:
     # 先轉成 256 色再存：存檔是最花時間的一步，轉了之後快一倍、檔案小三倍。
     buf = io.BytesIO()
     img.quantize(256, method=Image.Quantize.FASTOCTREE).save(buf, "PNG")

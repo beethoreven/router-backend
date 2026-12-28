@@ -459,3 +459,54 @@ def test_router_health_does_not_trigger_warm_up(warm_runs):
     client, runs = warm_runs
     client.get("/health")
     assert runs == []
+
+
+# ── 同一個事件送來不只一次、看不懂的內容 ──────────────────────────
+
+def test_the_same_event_is_handled_once(mama_stocker, calls, monkeypatch):
+    event = {**_private_message(AMY, "台積電"), "webhookEventId": "01ABC"}
+    sent = []
+    monkeypatch.setattr(backend.line_client, "reply", lambda token, message: sent.append(message) or True)
+    for events in ([event, event], [event], [{**event, "deliveryContext": {"isRedelivery": True}}]):
+        assert _post(mama_stocker, events).status_code == 200
+    assert sent == ["ok"]
+    assert [c for c in calls if c[0] == "track"] == [("track", AMY)]
+    # 沒有 id 的（實際上不會有）每次都處理。
+    _post(mama_stocker, [_private_message(AMY, "台積電")] * 2)
+    assert len(sent) == 3
+
+
+def test_an_event_whose_reply_failed_is_tried_again_when_redelivered(mama_stocker, calls, monkeypatch):
+    event = {**_private_message(AMY, "台積電"), "webhookEventId": "01ABC"}
+    results = [False, True, True]
+    monkeypatch.setattr(backend.line_client, "reply", lambda token, message: results.pop(0))
+    for _ in range(4):
+        _post(mama_stocker, [event])
+    assert results == [True]
+
+
+def test_memory_of_handled_events_does_not_grow_forever():
+    from apps.mama_stocker.line_utils import events
+
+    for i in range(events._MAX + 5):
+        assert events.first_time({"webhookEventId": str(i)})
+    assert len(events._seen) == events._MAX
+    assert not events.first_time({"webhookEventId": str(events._MAX + 4)})
+
+
+@pytest.mark.parametrize("raw", [b"", b"x", b'"x"', b"[1]", b'{"events": 5}', b'{"events": ["x", null]}'])
+def test_signed_body_that_makes_no_sense_is_200(mama_stocker, calls, raw):
+    resp = mama_stocker.post("/mama-stocker/line/webhook", data=raw,
+                             headers={"X-Line-Signature": signature.sign(raw, "test-secret")})
+    assert resp.status_code == 200
+    assert calls == []
+
+
+def test_a_chart_that_cannot_be_drawn_is_a_picture_saying_so(mama_stocker, monkeypatch):
+    def down(spec):
+        raise ConnectionError("連不上")
+    monkeypatch.setattr(images, "render", down)
+    resp = mama_stocker.get(f"/mama-stocker/line/img/{images.sign('t2330', 'test-secret')}.png")
+    assert resp.status_code == 200
+    assert resp.mimetype == "image/png" and resp.data.startswith(b"\x89PNG")
+    assert resp.headers["Cache-Control"] == "no-store"
