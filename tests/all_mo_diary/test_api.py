@@ -329,6 +329,13 @@ def test_app_config_validation(diary):
     assert ok.status_code == 200 and ok.get_json()["announcement"] == "週末維護"
 
 
+@pytest.mark.parametrize("key, name, limit", [("force_reason", "強制更新的原因", 300), ("update_url", "更新連結", 500),
+                                              ("announcement", "公告", 300)])
+def test_app_config_text_that_is_too_long_is_refused_by_its_name_on_the_page(diary, key, name, limit):
+    resp = diary.put(f"{ADMIN}/app-config", json={key: "字" * (limit + 1)}, headers=admin_headers(diary))
+    assert resp.status_code == 400 and resp.get_json()["error"] == f"「{name}」要是 {limit} 字以內的文字"
+
+
 def test_cors_only_for_the_admin_console(diary):
     resp = diary.options(f"{ADMIN}/overview", headers={"Origin": "http://localhost:8010",
                                                        "Access-Control-Request-Method": "GET"})
@@ -433,6 +440,18 @@ def test_publishing_while_a_font_is_being_deleted_leaves_it_out(diary):
     assert "error" not in out and out["value"]["count"] == 1
     release = diary.get(f"{ADMIN}/fonts", headers=admin).get_json()["release"]
     assert [f["id"] for f in release["content"]["fonts"]] == [kept], "the release never lists a deleted font"
+
+
+def test_the_console_gets_the_time_of_publishing_and_the_app_does_not(diary):
+    """The version is a UTC time stamp; the console shows the time in Taipei next to it."""
+    from datetime import datetime, timedelta
+
+    admin = admin_headers(diary)
+    _font_with_file(diary, admin, "字體")
+    assert diary.post(f"{ADMIN}/fonts/publish", headers=admin).status_code == 200
+    at = datetime.fromisoformat(diary.get(f"{ADMIN}/fonts", headers=admin).get_json()["release"]["published_at"])
+    assert at.tzinfo is not None and abs(datetime.now(at.tzinfo) - at) < timedelta(minutes=1)
+    assert set(_check(diary).get_json()["fonts"]) == {"status", "version", "content"}, "the app gets what it always has"
 
 
 def test_a_font_deleted_during_its_upload_leaves_no_file_behind(diary, monkeypatch):

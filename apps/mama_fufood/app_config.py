@@ -44,7 +44,7 @@ def update(cur, data: dict, by: str) -> None:
         if key in data:
             value = data[key]
             if not isinstance(value, str) or len(value) > _MAX_TEXT[key]:
-                raise ConfigError(f"{key} 要是 {_MAX_TEXT[key]} 字以內的文字")
+                raise ConfigError(f"「{NAMES[key]}」要是 {_MAX_TEXT[key]} 字以內的文字")
             fields[key] = value.strip()
     cfg = config.get()
     if fields.get("update_url") and not own_links.is_own_page(

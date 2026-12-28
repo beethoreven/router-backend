@@ -344,6 +344,55 @@ def test_publishing_while_a_draft_is_being_deleted_leaves_it_out(client, admin_t
     assert kept in ids and gone not in ids, "新版本不會列出已經刪掉的食材"
 
 
+def test_a_food_added_while_the_list_is_being_published_is_not_marked_published(client, admin_token):
+    """發布讀完草稿之後,另一位管理員才新增的食材不在那個版本裡:不算發布過,還能刪除。"""
+    import psycopg
+
+    from apps.mama_fufood import datasets
+    from tests.conftest import TEST_DATABASE_URL
+
+    _draft_food(client, admin_token, "先加")
+
+    def publish():
+        with psycopg.connect(TEST_DATABASE_URL) as publisher, publisher.cursor() as cur:
+            return datasets.publish(cur, "food_list", "admin@example.com")
+
+    with psycopg.connect(TEST_DATABASE_URL) as other:
+        other.execute("LOCK TABLE dataset_releases IN SHARE MODE")     # 發布停在寫入新版本之前
+        wait = _in_thread(publish)
+        late = _draft_food(client, admin_token, "後加")
+        other.commit()
+    assert "error" not in wait()
+    with psycopg.connect(TEST_DATABASE_URL) as conn:
+        content = datasets.latest(conn.cursor(), "food_list")["content"]
+    assert late not in [f["id"] for f in content["foods"]]
+    assert client.delete(f"/api/admin/foods/{late}", headers=admin_headers(admin_token)).status_code == 200
+
+
+@pytest.mark.parametrize("unit, change, refused, default", [
+    (3, {"default": True}, None, 3),                             # 兩位各設一個:後面那個
+    (2, {"disabled": True}, "預設單位不能停用", 2),
+])
+def test_two_admins_changing_units_leave_one_default_that_is_in_use(client, admin_token, unit, change, refused, default):
+    import psycopg
+
+    from apps.mama_fufood import datasets
+    from tests.conftest import TEST_DATABASE_URL
+
+    def other_admin():
+        with psycopg.connect(TEST_DATABASE_URL) as second, second.cursor() as scur:
+            datasets.update_unit(scur, unit, change)
+
+    with psycopg.connect(TEST_DATABASE_URL) as first, first.cursor() as cur:
+        datasets.update_unit(cur, 2, {"default": True})                # 還沒 commit
+        wait = _in_thread(other_admin)
+        first.commit()
+    error = wait().get("error")
+    assert refused in str(error) if refused else error is None
+    units = client.get("/api/admin/overview", headers=admin_headers(admin_token)).get_json()["draft"]["units"]
+    assert [(u["id"], u["disabled"]) for u in units if u["default"]] == [(default, False)]
+
+
 # ── 新增食材與刪除分組交錯:409,不是 500 ──
 
 def _empty_group(client, admin_token) -> int:
@@ -414,4 +463,6 @@ def test_a_save_leaves_what_someone_else_changed_since_the_page_was_drawn(client
     now = client.get("/api/admin/app-config", headers=admin).get_json()
     assert (now["dataset_notice"], now["force_reason"]) == ("週末維護", before["force_reason"]), "nothing of a refused save is kept"
     assert save(dataset_notice="沒有附上原本的內容").status_code == 200
+    too_long = save(dataset_notice="字" * 201)
+    assert too_long.status_code == 400 and "「通知文字」" in too_long.get_json()["error"], "the name on the page, not the key"
     assert save(dataset_notice="x", was="y").status_code == 400
