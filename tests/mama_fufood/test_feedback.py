@@ -386,3 +386,26 @@ def test_a_log_bundle_with_a_lone_surrogate_is_kept_and_opens_as_text(client, ad
     assert client.post("/api/v1/feedback", json=report, headers=pass_headers()).status_code == 201
     resp = client.get(f"/api/admin/feedback/{report['id']}", headers=admin_headers(admin_token))
     assert resp.status_code == 200 and "\\ude00" in resp.get_json()["logs"]["text"]
+
+
+def test_a_report_someone_else_has_handled_meanwhile_keeps_their_status_and_note(client, admin_token):
+    report = _feedback()
+    assert client.post("/api/v1/feedback", json=report, headers=pass_headers()).status_code == 201
+    admin = admin_headers(admin_token)
+
+    def save(**body):
+        return client.patch(f"/api/admin/feedback/{report['id']}", json=body, headers=admin)
+
+    assert save(status="done", was={"status": "new"}).status_code == 200
+    assert save(admin_note="回信了", was={"admin_note": ""}).status_code == 200
+    refused = save(admin_note="再問一次", was={"admin_note": ""})
+    assert refused.status_code == 409 and "「處理備註」" in refused.get_json()["error"]
+    now = client.get(f"/api/admin/feedback/{report['id']}", headers=admin).get_json()
+    assert (now["status"], now["admin_note"]) == ("done", "回信了")
+
+
+@pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e400"])
+def test_feedback_snapshot_with_a_number_json_cannot_hold_is_400(client, number):
+    body = json.dumps(_feedback(snapshot={"free": "NUMBER"})).replace('"NUMBER"', number)
+    resp = client.post("/api/v1/feedback", data=body, content_type="application/json", headers=pass_headers())
+    assert resp.status_code == 400

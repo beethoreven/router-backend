@@ -42,7 +42,7 @@ def test_what_the_apps_send_passes(raw):
     b"[" * 200_000 + b"]" * 200_000,
     b'{"logs": [{"a": ' + b"[" * 60_000 + b"]" * 60_000 + b"}]}",
     b'{"logs": [], "exit_reasons": ' + b"[" * 40 + b"]" * 40 + b"}",
-    b'{"logs": [{"a": NaN}]}', b'{"logs": [{"a": -Infinity}]}',
+    b'{"logs": [{"a": NaN}]}', b'{"logs": [{"a": -Infinity}]}', b'{"logs": [{"a": 1e400}]}', b'{"logs": [{"a": -1e400}]}',
     b'{"logs": [{"a": ' + b"1" * 5000 + b"}]}",
 ])
 def test_anything_else_is_400(raw):
@@ -76,6 +76,7 @@ def test_one_bundle_at_a_time_and_503_when_the_slot_stays_taken(monkeypatch):
     (b'[1, 2]', "text"),
     (b'{"logs": [{"a": ' + b"1" * 5000 + b"}]}", "text"),
     (b'{"logs": [{"a": NaN}]}', "text"),
+    (b'{"logs": [{"a": 1e400}]}', "text"),
     (b'\xff\xfe', "text"),
     (b'{"logs": "x"}', "dict"),
 ])

@@ -392,3 +392,26 @@ def test_deleting_a_group_while_a_food_is_being_added_to_it_is_409(client, admin
     assert resp.status_code == 409 and resp.get_json()["code"] == "conflict", resp.get_json()
     foods = client.get("/api/admin/overview", headers=admin_headers(admin_token)).get_json()["draft"]["foods"]
     assert any(f["group_id"] == group for f in foods), "食材留著,分組也還在"
+
+
+# ── Two people changing the same thing ──
+
+def test_a_save_leaves_what_someone_else_changed_since_the_page_was_drawn(client, admin_token):
+    admin = admin_headers(admin_token)
+
+    def save(**body):
+        return client.put("/api/admin/app-config", json=body, headers=admin)
+
+    before = client.get("/api/admin/app-config", headers=admin).get_json()
+    assert save(min_app_version="2.0.0", was={"min_app_version": before["min_app_version"]}).status_code == 200
+    # Another page, drawn before that: it changes the notification text only.
+    other = save(dataset_notice="週末維護", was={"dataset_notice": before["dataset_notice"]})
+    assert other.status_code == 200 and other.get_json()["min_app_version"] == "2.0.0"
+    # A third one has changed the same field.
+    refused = save(dataset_notice="不維護了", force_reason="原因", was={"dataset_notice": "", "force_reason": ""})
+    assert refused.status_code == 409 and refused.get_json()["code"] == "conflict"
+    assert "「通知文字」" in refused.get_json()["error"]
+    now = client.get("/api/admin/app-config", headers=admin).get_json()
+    assert (now["dataset_notice"], now["force_reason"]) == ("週末維護", before["force_reason"]), "nothing of a refused save is kept"
+    assert save(dataset_notice="沒有附上原本的內容").status_code == 200
+    assert save(dataset_notice="x", was="y").status_code == 400

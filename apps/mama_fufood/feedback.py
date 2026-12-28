@@ -11,12 +11,14 @@
 
 from __future__ import annotations
 
-from shared import timeutil
+from shared import edits, timeutil
 
 from . import config
 
 STATUSES = ("new", "in_progress", "done", "wont_fix")
 KINDS = ("suggestion", "problem")
+# 後台可以改的欄位,與它在畫面上的名稱。
+NAMES = {"status": "狀態", "admin_note": "處理備註"}
 _LIST_COLUMNS = ("id", "received_at", "kind", "description", "app_version", "device_model",
                  "os_version", "status", "attachment_bytes")
 # 附件的上限(feedback_table_limit_mb)之外,留給文字的空間。
@@ -131,6 +133,7 @@ def get(cur, feedback_id: str) -> dict | None:
 
 
 def update(cur, feedback_id: str, data: dict) -> bool:
+    """data:要改的欄位,以及「was」:畫面打開時那些欄位的內容(edits.check)。"""
     fields: dict = {}
     if "status" in data:
         if data["status"] not in STATUSES:
@@ -142,6 +145,11 @@ def update(cur, feedback_id: str, data: dict) -> bool:
         fields["admin_note"] = data["admin_note"]
     if not fields:
         return True
+    cur.execute(f"SELECT {', '.join(NAMES)} FROM feedback WHERE id = %s FOR UPDATE", (feedback_id,))
+    row = cur.fetchone()
+    if row is None:
+        return False
+    edits.check(dict(zip(NAMES, row)), fields, data.get("was"), NAMES)
     assignments = ", ".join(f"{k} = %s" for k in fields)
     cur.execute(f"UPDATE feedback SET {assignments}, updated_at = now() WHERE id = %s",
                 (*fields.values(), feedback_id))

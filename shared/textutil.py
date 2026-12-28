@@ -6,6 +6,8 @@ app's spec, and they differ between apps.
 
 from __future__ import annotations
 
+import json
+
 import regex
 
 
@@ -63,3 +65,16 @@ def too_deep(value, limit: int = MAX_JSON_DEPTH) -> bool:
         else:
             stack.pop()
     return False
+
+
+def storable_json(value, max_bytes: int) -> bool:
+    """Whether Postgres takes `value` as JSON of at most `max_bytes`: not nested too deep, and no NaN or
+    Infinity. Python reads those (and turns a number like 1e400 into one), but they aren't JSON, so the
+    insert would fail."""
+    # The depth first: json.dumps itself fails on nesting deep enough.
+    if too_deep(value):
+        return False
+    try:
+        return len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode()) <= max_bytes
+    except ValueError:  # NaN and Infinity, and half of a surrogate pair
+        return False

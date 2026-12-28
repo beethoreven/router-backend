@@ -22,6 +22,7 @@ memory of the one 512 MB instance all apps run in.
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 
@@ -39,13 +40,21 @@ def _no_constant(name: str):
     raise ValueError(f"{name} is not JSON")
 
 
+def _finite(text: str) -> float:
+    """1e400 is JSON, but Python reads it as Infinity, which can't be written back as JSON."""
+    value = float(text)
+    if math.isinf(value):
+        raise ValueError("a number too large")
+    return value
+
+
 def check_bundle(raw: bytes) -> None:
     """Raises PayloadError (400) unless the decompressed attachment is what the apps build.
 
     Anything else would be stored and then fail to open in the admin console: a 500 for nesting too
     deep to parse, a broken page for a wrong shape."""
     try:
-        bundle = json.loads(raw.decode("utf-8"), parse_constant=_no_constant)
+        bundle = json.loads(raw.decode("utf-8"), parse_constant=_no_constant, parse_float=_finite)
     # RecursionError: nesting hundreds of thousands deep (a few hundred bytes once gzipped).
     # ValueError covers bad JSON, NaN/Infinity (Dart's jsonEncode never writes them) and integers past
     # Python's 4300-digit limit.
@@ -87,7 +96,7 @@ def for_console(attachment, max_decompressed: int) -> dict | None:
         return {"text": "（記錄檔解不開）"}
     try:
         # NaN/Infinity too: jsonify would write them as they are, and the console's browser can't parse that.
-        logs = json.loads(raw.decode("utf-8"), parse_constant=_no_constant)
+        logs = json.loads(raw.decode("utf-8"), parse_constant=_no_constant, parse_float=_finite)
     except (UnicodeDecodeError, ValueError, RecursionError):
         logs = None
     # A lone surrogate ("\ude00", which Dart writes for half an emoji cut off in a log line) parses, but the

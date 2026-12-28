@@ -209,6 +209,35 @@ def test_the_admin_list_is_read_once_and_again_after_a_change(monkeypatch):
     assert auth.may_sign_in("c@example.com")
 
 
+@pytest.mark.parametrize("end", [lambda auth: auth.forget("token"), lambda auth: auth.forget_all()])
+def test_a_session_that_ends_while_it_is_being_checked_is_not_remembered(monkeypatch, end):
+    """Signing out, or removing an admin, while a request of theirs is reading the database."""
+    ended = []
+
+    class Db:
+        @contextlib.contextmanager
+        def connection(self):
+            yield self
+
+        cursor = connection
+
+    auth = admin_auth.AdminAuth("x", database=Db(), purpose=b"x", secret=lambda: "s", first_admin=lambda: "",
+                                idle_days=lambda: 1, cache_ttl=lambda: 30)
+
+    def resolve(_cur, _token):
+        if ended:
+            return None
+        ended.append(1)
+        end(auth)
+        return "a@example.com"
+
+    monkeypatch.setattr(auth.sessions, "looks_valid", lambda _token: True)
+    monkeypatch.setattr(auth.sessions, "resolve", resolve)
+    monkeypatch.setattr(auth.admins, "is_admin", lambda _cur, _email: True)
+    assert auth.identify("token")[0] == "a@example.com", "read before it ended"
+    assert auth.identify("token")[0] is None
+
+
 def test_the_first_admin_is_never_offered_for_removal():
     class Rows(list):
         execute = lambda self, *_: None
