@@ -8,12 +8,15 @@
 
 from __future__ import annotations
 
-from shared import own_links
+from shared import edits, own_links
 
 from . import config
 from .textutil import parse_version
 
-FIELDS = ("min_app_version", "force_reason", "update_url", "dataset_notice")
+# 每個欄位,以及它在後台畫面上的名稱。
+NAMES = {"min_app_version": "最低可用 App 版本", "force_reason": "強制更新的原因", "update_url": "更新連結",
+         "dataset_notice": "通知文字"}
+FIELDS = tuple(NAMES)
 _MAX_TEXT = {"force_reason": 300, "update_url": 500, "dataset_notice": 200}
 
 
@@ -31,6 +34,7 @@ def get(cur) -> dict:
 
 
 def update(cur, data: dict, by: str) -> None:
+    """data:要改的欄位,以及「was」:畫面打開時那些欄位的內容(edits.check)。"""
     fields: dict = {}
     if "min_app_version" in data:
         if parse_version(data["min_app_version"]) is None:
@@ -48,6 +52,8 @@ def update(cur, data: dict, by: str) -> None:
         raise ConfigError("更新連結只能是 App 自己的網站，或它的 GitHub Release 頁面")
     if not fields:
         return
+    cur.execute(f"SELECT {', '.join(FIELDS)} FROM app_config WHERE id FOR UPDATE")
+    edits.check(dict(zip(FIELDS, cur.fetchone())), fields, data.get("was"), NAMES)
     assignments = ", ".join(f"{k} = %s" for k in fields)
     cur.execute(f"UPDATE app_config SET {assignments}, updated_at = now(), updated_by = %s WHERE id",
                 (*fields.values(), by))

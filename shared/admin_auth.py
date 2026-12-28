@@ -280,6 +280,7 @@ class AdminAuth:
         if token:
             with self._lock:
                 self._cache.pop(token, None)
+                self._drops += 1
 
     def forget_all(self) -> None:
         """Drops every remembered session and the copy of the admin list."""
@@ -294,12 +295,16 @@ class AdminAuth:
             hit = self._cache.get(token)
             return hit[1] if hit is not None and hit[0] > now else None
 
-    def _remember(self, token: str, email: str) -> None:
+    def _remember(self, token: str, email: str, drops: int) -> None:
+        """drops: self._drops from before the database was read. If something has been dropped since, this
+        session may be one that just ended: remembering it would keep it working until the copy expires."""
         ttl = self._cache_ttl()
         if ttl <= 0:
             return
         now = time.monotonic()
         with self._lock:
+            if drops != self._drops:
+                return
             for stale in [t for t, (expires, _e) in self._cache.items() if expires <= now]:
                 del self._cache[stale]
             self._cache[token] = (now + ttl, email)
@@ -319,6 +324,8 @@ class AdminAuth:
         email = self._peek(token)
         if email is not None:
             return email, None
+        with self._lock:
+            drops = self._drops
         with self._database.connection() as conn:
             with conn.cursor() as cur:
                 email = self.sessions.resolve(cur, token)
@@ -330,7 +337,7 @@ class AdminAuth:
             if has_request_context():
                 g.audit_actor = email
             return None, FORBIDDEN
-        self._remember(token, email)
+        self._remember(token, email, drops)
         return email, None
 
     def require_admin(self, fn):

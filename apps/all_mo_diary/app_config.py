@@ -3,12 +3,15 @@ announcement (one row). Edited in the admin console; changing them needs no app 
 
 from __future__ import annotations
 
-from shared import own_links
+from shared import edits, own_links
 
 from . import config
 from .textutil import parse_version
 
-FIELDS = ("min_app_version", "force_reason", "update_url", "announcement")
+# Each field and the name it has in the console.
+NAMES = {"min_app_version": "最低可用 App 版本", "force_reason": "強制更新的原因", "update_url": "更新連結",
+         "announcement": "公告"}
+FIELDS = tuple(NAMES)
 _MAX_TEXT = {"force_reason": 300, "update_url": 500, "announcement": 300}
 
 
@@ -26,6 +29,7 @@ def get(cur) -> dict:
 
 
 def update(cur, data: dict, by: str) -> None:
+    """data: the fields to change and, as "was", what they held when the console drew them (edits.check)."""
     fields: dict = {}
     if "min_app_version" in data:
         if parse_version(data["min_app_version"]) is None:
@@ -43,6 +47,8 @@ def update(cur, data: dict, by: str) -> None:
         raise ConfigError("更新連結只能是 App 自己的網站，或它的 GitHub Release 頁面")
     if not fields:
         return
+    cur.execute(f"SELECT {', '.join(FIELDS)} FROM app_config WHERE id FOR UPDATE")
+    edits.check(dict(zip(FIELDS, cur.fetchone())), fields, data.get("was"), NAMES)
     assignments = ", ".join(f"{k} = %s" for k in fields)
     cur.execute(f"UPDATE app_config SET {assignments}, updated_at = now(), updated_by = %s WHERE id",
                 (*fields.values(), by))

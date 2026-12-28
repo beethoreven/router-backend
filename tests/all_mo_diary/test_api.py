@@ -717,3 +717,52 @@ def test_a_log_bundle_with_a_lone_surrogate_is_kept_and_opens_as_text(diary):
     assert diary.post(FEEDBACK, json=report, headers=pass_for()).status_code == 201
     resp = diary.get(f"{ADMIN}/feedback/{report['id']}", headers=admin_headers(diary))
     assert resp.status_code == 200 and "\\ude00" in resp.get_json()["logs"]["text"]
+
+
+# ── Two people changing the same thing ──
+
+def test_a_save_leaves_what_someone_else_changed_since_the_page_was_drawn(diary):
+    admin = admin_headers(diary)
+    before = diary.get(f"{ADMIN}/app-config", headers=admin).get_json()
+
+    def save(**body):
+        return diary.put(f"{ADMIN}/app-config", json=body, headers=admin)
+
+    assert save(min_app_version="2.0.0", was={"min_app_version": before["min_app_version"]}).status_code == 200
+    # Another page, drawn before that: it changes the announcement only.
+    other = save(announcement="週末維護", was={"announcement": ""})
+    assert other.status_code == 200 and other.get_json()["min_app_version"] == "2.0.0"
+    # A third one has changed the same field.
+    refused = save(announcement="不維護了", force_reason="原因", was={"announcement": "", "force_reason": ""})
+    assert refused.status_code == 409 and refused.get_json()["code"] == "conflict"
+    assert "「公告」" in refused.get_json()["error"]
+    now = diary.get(f"{ADMIN}/app-config", headers=admin).get_json()
+    assert (now["announcement"], now["force_reason"]) == ("週末維護", ""), "nothing of a refused save is kept"
+    assert save(announcement="週末維護", was={"announcement": ""}).status_code == 200, "the same save sent again"
+    assert save(announcement="沒有附上原本的內容").status_code == 200
+    assert save(announcement="x", was="y").status_code == 400
+
+
+def test_a_report_someone_else_has_handled_meanwhile_keeps_their_status_and_note(diary):
+    report = _feedback()
+    assert diary.post(FEEDBACK, json=report, headers=pass_for()).status_code == 201
+    admin = admin_headers(diary)
+
+    def save(**body):
+        return diary.patch(f"{ADMIN}/feedback/{report['id']}", json=body, headers=admin)
+
+    assert save(status="done", was={"status": "new"}).status_code == 200
+    assert save(admin_note="回信了", was={"admin_note": ""}).status_code == 200
+    refused = save(admin_note="再問一次", was={"admin_note": ""})
+    assert refused.status_code == 409 and "「處理備註」" in refused.get_json()["error"]
+    now = diary.get(f"{ADMIN}/feedback/{report['id']}", headers=admin).get_json()
+    assert (now["status"], now["admin_note"]) == ("done", "回信了")
+    missing = diary.patch(f"{ADMIN}/feedback/{uuid.uuid4()}", json={"status": "done", "was": {"status": "new"}}, headers=admin)
+    assert missing.status_code == 404
+
+
+@pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e400"])
+def test_feedback_snapshot_with_a_number_json_cannot_hold_is_400(diary, number):
+    body = json.dumps(_feedback(snapshot={"free": "NUMBER"})).replace('"NUMBER"', number)
+    resp = diary.post(FEEDBACK, data=body, content_type="application/json", headers=pass_for())
+    assert resp.status_code == 400 and resp.get_json()["code"] == "bad_request"

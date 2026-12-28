@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from flask import Blueprint, g, jsonify, request
 
-from shared import feedback_logs, google_auth, payload
+from shared import edits, feedback_logs, google_auth, payload
 from shared.admin_auth import normalize_email
 from shared.quota import DailyCounter
 
@@ -64,6 +64,11 @@ def _reload_cache() -> bool:
 @bp.errorhandler(fonts.FontError)
 def _edit_error(exc):
     return _error(400, "invalid", str(exc))
+
+
+@bp.errorhandler(edits.Conflict)
+def _edit_conflict(exc):
+    return _error(409, "conflict", str(exc))
 
 
 @bp.errorhandler(github_release.UploadError)

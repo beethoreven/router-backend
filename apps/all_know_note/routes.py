@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import json
 import re
 
 from flask import Blueprint, jsonify, request
@@ -17,7 +16,7 @@ from psycopg.types.json import Jsonb
 
 from shared import feedback_logs, google_auth, payload, timeutil
 from shared.quota import DailyCounter, DailyIds
-from shared.textutil import longer_than, too_deep
+from shared.textutil import longer_than, storable_json
 
 from . import cache, config, db, latest_release
 from . import feedback as feedback_db
@@ -215,9 +214,7 @@ def _parse_feedback(body) -> dict:
     if parse_version(body.get("app_version")) is None:
         raise payload.PayloadError("App 版本的格式不對")
     snapshot = body.get("snapshot")
-    # The depth first: json.dumps itself fails on nesting deep enough (shared.textutil.MAX_JSON_DEPTH).
-    if (not isinstance(snapshot, dict) or too_deep(snapshot)
-            or len(json.dumps(snapshot, ensure_ascii=False).encode()) > SNAPSHOT_MAX_BYTES):
+    if not isinstance(snapshot, dict) or not storable_json(snapshot, SNAPSHOT_MAX_BYTES):
         raise payload.PayloadError("快照的格式不對或太大")
 
     attachment = None
