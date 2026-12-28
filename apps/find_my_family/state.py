@@ -9,6 +9,10 @@
   在原地沒動的人會暫時顯示比較舊的時間,等下一次心跳(最多 30 分鐘)就恢復。
 - **權限每次請求都查這裡。** 通行證只證明「是誰」;是不是成員、是不是管理員看這份名單。
   移出名單的人,管理員按下的那一刻起就進不來(reload 在同一個請求裡完成)。
+- **重新載入時有人正好送來新的點**(管理員改名單、有人登入都會重新載入):讀資料庫的期間存進去的點記在
+  _stored_meanwhile,載入完再補上;已經讀到的不重複加。
+- **每個人最後的位置一直留著**(last_point),不管多久以前:App 靜止時不送點,待在同一個地方超過
+  trail_hours 小時的人,地圖上還是要看得到。軌跡(points)只算 trail_hours 小時內的。
 - **重啟後自動重建。** 第一個請求在背景開一條執行緒載入。失敗時第一次等 cache_retry_seconds 秒,
   之後每次加倍,最長 BACKGROUND_RETRY_MAX_SECONDS(30 分鐘):好幾個 App 共用一個行程、保活讓它不休眠,
   資料庫一直連不上(Neon 額度用完、連線字串錯了)時,不能每 30 秒連一次直到下次部署(同 shared.snapshot_cache)。
@@ -49,6 +53,7 @@ class FamilyState:
             self.app_versions: dict[str, dict] = {}
             self._by_sub: dict[str, int] = {}
             self._points: dict[int, list[dict]] = {}
+            self._stored_meanwhile: list[tuple[int, list[dict]]] | None = None  # 只有載入中才不是 None
             self._last_seen: dict[int, datetime] = {}
             self._last_app_at: dict[int, datetime] = {}
             self._loader_started = False
@@ -59,26 +64,34 @@ class FamilyState:
     def _load(self) -> None:
         cfg = config.get()
         since = timeutil.now() - timedelta(hours=cfg.trail_hours)
-        with db.connection() as conn:
-            with conn.cursor() as cur:
-                users = db.all_users(cur)
-                rows = db.recent_points(cur, since, cfg.max_stored_points)
-                app_versions = versions.all_rows(cur)
-        points: dict[int, list[dict]] = {}
-        for user_id, lat, lng, acc, recorded_at, source in rows:
-            points.setdefault(user_id, []).append(
-                {"lat": lat, "lng": lng, "accuracy_m": acc, "recorded_at": recorded_at, "source": source})
         with self._lock:
-            self.members = {u["id"]: u for u in users}
-            self.app_versions = app_versions
-            self._by_sub = {u["google_sub"]: u["id"] for u in users if u["google_sub"]}
-            self._points = points
-            for user_id, pts in points.items():
-                self._bump(self._last_seen, user_id, pts[-1]["recorded_at"])
-                app_pts = [p for p in pts if p["source"] != "web"]
-                if app_pts:
-                    self._bump(self._last_app_at, user_id, app_pts[-1]["recorded_at"])
-            self.loaded = True
+            self._stored_meanwhile = []
+        try:
+            with db.connection() as conn:
+                with conn.cursor() as cur:
+                    users = db.all_users(cur)
+                    rows = db.recent_points(cur, since, cfg.max_stored_points)
+                    app_versions = versions.all_rows(cur)
+            points: dict[int, list[dict]] = {}
+            for user_id, lat, lng, acc, recorded_at, source in rows:
+                points.setdefault(user_id, []).append(
+                    {"lat": lat, "lng": lng, "accuracy_m": acc, "recorded_at": recorded_at, "source": source})
+            with self._lock:
+                self.members = {u["id"]: u for u in users}
+                self.app_versions = app_versions
+                self._by_sub = {u["google_sub"]: u["id"] for u in users if u["google_sub"]}
+                self._points = points
+                for user_id, new_points in self._stored_meanwhile:
+                    self._merge(user_id, new_points)
+                for user_id, pts in points.items():
+                    self._bump(self._last_seen, user_id, pts[-1]["recorded_at"])
+                    app_pts = [p for p in pts if p["source"] != "web"]
+                    if app_pts:
+                        self._bump(self._last_app_at, user_id, app_pts[-1]["recorded_at"])
+                self.loaded = True
+        finally:
+            with self._lock:
+                self._stored_meanwhile = None
 
     def reload(self) -> None:
         """從資料庫重新載入(管理員改完名單後呼叫)。失敗就丟出例外,讓那個請求回錯誤。"""
@@ -146,11 +159,13 @@ class FamilyState:
             return [m for m in self.members.values() if m["status"] == "active"]
 
     def points(self, user_id: int) -> list[dict]:
+        """trail_hours 小時內的點。"""
         cutoff = timeutil.now() - timedelta(hours=config.get().trail_hours)
         with self._lock:
             return [p for p in self._points.get(user_id, []) if p["recorded_at"] >= cutoff]
 
     def last_point(self, user_id: int) -> dict | None:
+        """最後的位置,可能是 trail_hours 小時以前的。"""
         with self._lock:
             pts = self._points.get(user_id)
             return pts[-1] if pts else None
@@ -178,11 +193,17 @@ class FamilyState:
                 self._bump(self._last_app_at, user_id, at)
 
     def add_points(self, user_id: int, new_points: list[dict]) -> None:
-        cutoff = timeutil.now() - timedelta(hours=config.get().trail_hours)
         with self._lock:
-            merged = self._points.get(user_id, []) + new_points
-            merged.sort(key=lambda p: p["recorded_at"])
-            self._points[user_id] = [p for p in merged if p["recorded_at"] >= cutoff]
+            if self._stored_meanwhile is not None:
+                self._stored_meanwhile.append((user_id, new_points))
+            self._merge(user_id, new_points)
+
+    def _merge(self, user_id: int, new_points: list[dict]) -> None:
+        """同一個點只留一個:剛寫進資料庫的點,可能正好已經由重新載入讀進來了。"""
+        cutoff = timeutil.now() - timedelta(hours=config.get().trail_hours)
+        merged = {(p["recorded_at"], p["source"]): p for p in self._points.get(user_id, []) + new_points}
+        pts = sorted(merged.values(), key=lambda p: p["recorded_at"])
+        self._points[user_id] = [p for p in pts if p["recorded_at"] >= cutoff] or pts[-1:]
 
     def drop_points(self, user_id: int) -> None:
         with self._lock:

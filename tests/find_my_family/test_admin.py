@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from contextlib import contextmanager
+
 import psycopg
 
 from tests.find_my_family.conftest import FIRST_ADMIN, add_member, auth, login, point
@@ -132,3 +135,70 @@ def test_rename_shows_on_the_map(client, admin, mom, db):
     client.patch(f"/api/v1/admin/members/{member_id}", headers=admin, json={"display_name": "老媽"})
     names = [m["display_name"] for m in client.get("/api/v1/family", headers=mom_headers).get_json()["members"]]
     assert "老媽" in names
+
+
+def _just_before_the_database(monkeypatch, db, sql):
+    """下一次連資料庫之前,別人剛好做完了這件事。"""
+    from apps.find_my_family import db as app_db
+
+    real = app_db.connection
+
+    @contextmanager
+    def connection():
+        monkeypatch.setattr(app_db, "connection", real)
+        with psycopg.connect(db) as conn:
+            conn.execute(sql)
+        with real() as conn:
+            yield conn
+
+    monkeypatch.setattr(app_db, "connection", connection)
+
+
+def test_a_save_does_not_undo_what_another_admin_changed(client, admin, mom, db):
+    member_id, _ = mom
+    path = f"/api/v1/admin/members/{member_id}"
+    was = {"display_name": "媽媽", "color": "#3366cc", "is_admin": False}
+    assert client.patch(path, headers=admin, json={"display_name": "老媽", "was": was}).status_code == 200
+    # 改的是別的欄位:兩個人的修改都在。改的是同一個:不蓋掉,說明是哪一個。
+    assert client.patch(path, headers=admin, json={"color": "#112233", "was": was}).status_code == 200
+    resp = client.patch(path, headers=admin, json={"display_name": "娘親", "is_admin": True, "was": was})
+    assert resp.status_code == 409 and resp.get_json()["code"] == "conflict" and "「名字」" in resp.get_json()["error"]
+    member = _member(client, admin, member_id)
+    assert (member["display_name"], member["color"], member["is_admin"]) == ("老媽", "#112233", False)
+    # 重送同一個修改、沒有附上原本的內容,都照常儲存。
+    assert client.patch(path, headers=admin, json={"display_name": "老媽", "was": was}).status_code == 200
+    assert client.patch(path, headers=admin, json={"display_name": "娘親"}).status_code == 200
+    assert client.patch(path, headers=admin, json={"display_name": "x", "was": 3}).status_code == 400
+
+
+def test_locations_of_someone_restored_meanwhile_are_not_deleted(client, admin, mom, db, monkeypatch):
+    member_id, mom_headers = mom
+    client.post("/api/v1/locations", headers=mom_headers, json={"source": "android", "points": [point(25, 121.5, 1)]})
+    client.patch(f"/api/v1/admin/members/{member_id}", headers=admin, json={"status": "removed"})
+    _just_before_the_database(monkeypatch, db, "UPDATE users SET status = 'active', removed_at = NULL")
+    resp = client.delete(f"/api/v1/admin/members/{member_id}/locations", headers=admin)
+    assert resp.status_code == 409 and resp.get_json()["code"] == "still_active"
+    assert _member(client, admin, member_id)["stored_points"] == 1
+
+
+def test_two_admins_can_not_take_each_other_off(client, admin, mom, db, monkeypatch):
+    from apps.find_my_family import config
+
+    member_id, _ = mom
+    client.patch(f"/api/v1/admin/members/{member_id}", headers=admin, json={"is_admin": True})
+    monkeypatch.setattr(config, "_current", config.FindMyFamilyConfig(
+        **{**config.get().__dict__, "first_admin_email": ""}))
+    _just_before_the_database(monkeypatch, db, f"UPDATE users SET is_admin = (id = {member_id})")
+    resp = client.patch(f"/api/v1/admin/members/{member_id}", headers=admin, json={"is_admin": False})
+    assert resp.status_code == 409 and resp.get_json()["code"] == "last_admin"
+
+
+def test_characters_the_database_can_not_store_are_a_400(client, admin):
+    def send(method, path, body):
+        # json.dumps 會把這些字元寫成 \\u 開頭的代號,和瀏覽器送出來的一樣。
+        return getattr(client, method)(path, headers=admin, data=json.dumps(body), content_type="application/json")
+
+    for bad in ("\x00", "\ud83d"):
+        for email, name in ((f"a{bad}b@example.com", "新的人"), ("new@example.com", f"新{bad}人")):
+            assert send("post", "/api/v1/admin/members", {"email": email, "display_name": name}).status_code == 400
+        assert send("put", "/api/v1/admin/app-versions/android", {"force_reason": f"原因{bad}"}).status_code == 400

@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import math
 from datetime import datetime, timedelta, timezone
 
 from flask import Blueprint, g, jsonify, request
@@ -155,7 +154,12 @@ def revoke_all():
     if not revoke_attempts.try_take(sub):
         rejections.note("登出所有裝置太頻繁")
         return error(429, "too_many_requests", "今天的操作次數已達上限,請明天再試")
-    passes.revoke(sub)
+    try:
+        passes.revoke(sub)
+    except Exception:
+        # 沒有登出任何裝置,不算一次:手機掉了的人不能因為資料庫剛好連不上,就要等到明天。
+        revoke_attempts.give_back(sub)
+        raise
     return jsonify({"ok": True})
 
 
@@ -197,25 +201,31 @@ def _source(body) -> str | None:
     return source if source in db.SOURCES else None
 
 
+def _within(value, low: int, high: int) -> bool:
+    """是不是這個範圍裡的數字。直接比大小,不先轉成 float:JSON 的整數可以有幾千位數,轉換會丟例外。
+    無限大與 NaN 比出來都不成立。"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and low <= value <= high
+
+
 def _parse_point(raw) -> dict | None:
     if not isinstance(raw, dict):
         return None
     lat, lng, acc = raw.get("lat"), raw.get("lng"), raw.get("accuracy_m")
-    for v in (lat, lng):
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
-            return None
-    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+    if not _within(lat, -90, 90) or not _within(lng, -180, 180):
         return None
-    if acc is not None:
-        if isinstance(acc, bool) or not isinstance(acc, (int, float)) or not math.isfinite(acc):
-            return None
-        if acc < 0 or acc > MAX_ACCURACY_M:
-            return None
+    if acc is not None and not _within(acc, 0, MAX_ACCURACY_M):
+        return None
     recorded_at = from_ms(raw.get("recorded_at_ms"))
     if recorded_at is None:
         return None
     return {"lat": float(lat), "lng": float(lng), "accuracy_m": None if acc is None else float(acc),
             "recorded_at": recorded_at}
+
+
+def _phone_is_reporting(member_id: int, now: datetime) -> bool:
+    """這個人的手機最近有回報(位置或心跳):網頁送來的位置就不採用。"""
+    last_app = family.last_app_at(member_id)
+    return last_app is not None and now - last_app < timedelta(minutes=config.get().web_ignore_minutes)
 
 
 @bp.post("/api/v1/locations")
@@ -232,6 +242,8 @@ def upload_locations():
     每個人 trail_hours 小時內最多存 max_stored_points 個點:全部都放在記憶體,而且所有 App 共用一個行程。
     超過就整批回 429,App 會把點留著,等舊的點過期之後再送。數的是記憶體裡的點,重啟後會從資料庫
     載回來,所以重啟不會重新計算。
+
+    送到一半時被移出的,整批不存:移出之後不會再多出新的位置,管理員刪掉他的資料之後也不會。
     """
     cfg = config.get()
     body = payload.read_json(request, LOCATIONS_MAX_BYTES)
@@ -244,11 +256,9 @@ def upload_locations():
 
     m = g.member
     now = timeutil.now()
-    if source == "web":
-        last_app = family.last_app_at(m["id"])
-        if last_app and now - last_app < timedelta(minutes=cfg.web_ignore_minutes):
-            family.seen(m["id"], source, now)
-            return jsonify({"stored": 0, "duplicate": 0, "ignored": len(raw_points), "rejected": 0})
+    if source == "web" and _phone_is_reporting(m["id"], now):
+        family.seen(m["id"], source, now)
+        return jsonify({"stored": 0, "duplicate": 0, "ignored": len(raw_points), "rejected": 0})
 
     cutoff = now - timedelta(hours=cfg.trail_hours)
     rejected = 0
@@ -285,6 +295,8 @@ def upload_locations():
     if accepted:
         with db.connection() as conn:
             with conn.cursor() as cur:
+                if not db.hold_active(cur, m["id"]):
+                    return error(403, "removed", "這個帳號已經被移出家人名單")
                 stored = db.insert_points(cur, m["id"], accepted)
                 db.prune_active_points(cur, cutoff)
         family.add_points(m["id"], stored)
@@ -296,13 +308,22 @@ def upload_locations():
 @bp.post("/api/v1/heartbeat")
 @member_required()
 def heartbeat():
-    """靜止時每 heartbeat_minutes 分鐘一次:只更新記憶體裡的最後連線時間,不碰資料庫。"""
+    """靜止時每 heartbeat_minutes 分鐘一次:只更新記憶體裡的最後連線時間,不碰資料庫。
+
+    網頁的心跳另外回 send_location:手機已經一陣子沒有回報,而地圖上最後的位置不是網頁送的,請網頁把
+    現在的位置再送一次。停在原地的電腦自己不會再送,之前送的又因為手機在回報而沒有採用。
+    """
     body = payload.read_json(request, SMALL_MAX_BYTES)
     source = _source(body)
     if source is None:
         return error(400, "bad_request", "格式不正確")
-    family.seen(g.member["id"], source, timeutil.now())
-    return jsonify({"ok": True})
+    member_id, now = g.member["id"], timeutil.now()
+    family.seen(member_id, source, now)
+    if source != "web":
+        return jsonify({"ok": True})
+    last = family.last_point(member_id)
+    return jsonify({"ok": True, "send_location": not _phone_is_reporting(member_id, now)
+                    and (last is None or last["source"] != "web")})
 
 
 # ── 地圖與軌跡 ────────────────────────────────────────────────
@@ -312,24 +333,31 @@ def _point_out(p: dict) -> dict:
             "recorded_at_ms": ms(p["recorded_at"]), "source": p["source"]}
 
 
+def _online(last_seen: datetime | None, now: datetime) -> bool:
+    return last_seen is not None and now - last_seen <= timedelta(minutes=config.get().offline_after_minutes)
+
+
 @bp.get("/api/v1/family")
 @member_required()
 def family_map():
-    """全家目前的狀態:最後位置、最後連線、在這裡待了多久、24 小時移動距離、是否失去聯絡。只讀記憶體。"""
+    """全家目前的狀態:最後位置、最後連線、在這裡待了多久、24 小時移動距離、是否失去聯絡。只讀記憶體。
+
+    最後位置不管多久以前都回:App 靜止時不送點,待在同一個地方超過 24 小時的人還是在那裡。
+    """
     cfg = config.get()
     now = timeutil.now()
     out = []
     for m in sorted(family.active_members(), key=lambda x: x["id"]):
         pts = family.points(m["id"])
+        last = family.last_point(m["id"])
         last_seen = family.last_seen(m["id"])
-        online = last_seen is not None and now - last_seen <= timedelta(minutes=cfg.offline_after_minutes)
         out.append({
             **public_member(m),
             "is_me": m["id"] == g.member["id"],
-            "status": "online" if online else "lost",
+            "status": "online" if _online(last_seen, now) else "lost",
             "last_seen_ms": ms(last_seen),
-            "location": _point_out(pts[-1]) if pts else None,
-            "stay_since_ms": ms(geo.stay_since(pts, cfg.stay_radius_m)),
+            "location": _point_out(last) if last else None,
+            "stay_since_ms": ms(geo.stay_since(pts or [last], cfg.stay_radius_m)) if last else None,
             "distance_24h_m": round(geo.total_distance_m(pts)),
         })
     return jsonify({"now_ms": ms(now), "members": out})
@@ -338,21 +366,25 @@ def family_map():
 @bp.get("/api/v1/trail/<int:member_id>")
 @member_required()
 def trail(member_id: int):
-    """一位家人 24 小時內的點與停留點。只讀記憶體。"""
+    """一位家人 24 小時內的點與停留點。只讀記憶體。
+
+    still_at:24 小時內沒有點、但手機還連得上的人,一直待著的地方;其他人是 null。
+    """
     cfg = config.get()
     target = family.members.get(member_id)
     if target is None or target["status"] != "active":
         return error(404, "not_found", "找不到這位家人")
     now = timeutil.now()
     pts = family.points(member_id)
-    last_seen = family.last_seen(member_id)
-    online = last_seen is not None and now - last_seen <= timedelta(minutes=cfg.offline_after_minutes)
+    online = _online(family.last_seen(member_id), now)
+    last = family.last_point(member_id)
     stays = geo.stays(pts, radius_m=cfg.stay_radius_m, min_minutes=cfg.stay_minutes, now=now, ongoing=online)
     return jsonify({
         "member": public_member(target),
         "now_ms": ms(now),
         "from_ms": ms(now - timedelta(hours=cfg.trail_hours)),
         "points": [_point_out(p) for p in pts],
+        "still_at": _point_out(last) if last and online and not pts else None,
         "stays": [{"lat": s["lat"], "lng": s["lng"], "start_ms": ms(s["start"]), "end_ms": ms(s["end"]),
                    "minutes": s["minutes"], "ongoing": s["ongoing"]} for s in stays],
         "distance_m": round(geo.total_distance_m(pts)),

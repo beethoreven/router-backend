@@ -168,3 +168,16 @@ def test_latest_release_reads_the_redirect(monkeypatch):
     monkeypatch.setattr(latest_release.requests, "head", head)
     assert latest_release._fetch("beethoreven/find-my-family-app") == "0.3.0"
     assert calls[1].endswith("/download/v0.3.0/find-my-family-0.3.0.apk")
+
+
+def test_a_save_changes_only_the_fields_it_sends(client, admin):
+    was = {"min_version": "0.0.0", "force_reason": "", "update_url": ""}
+    path = "/api/v1/admin/app-versions/android"
+    assert client.put(path, headers=admin, json={"min_version": "0.3.0", "was": was}).status_code == 200
+    assert client.put(path, headers=admin, json={"force_reason": "重大問題\n請更新", "was": was}).status_code == 200
+    resp = client.put(path, headers=admin, json={"min_version": "0.4.0", "was": was})
+    assert resp.status_code == 409 and "「最低可用版本」" in resp.get_json()["error"]
+    data = client.get("/api/v1/admin/app-versions", headers=admin).get_json()
+    android = [p for p in data["platforms"] if p["platform"] == "android"][0]
+    assert (android["min_version"], android["force_reason"]) == ("0.3.0", "重大問題\n請更新")
+    assert client.put(path, headers=admin, json={"was": was}).status_code == 400

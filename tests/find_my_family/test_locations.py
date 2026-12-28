@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import psycopg
@@ -266,3 +267,105 @@ def test_ready_never_says_when_someone_last_moved(client, mom):
     resp = client.get("/ready")
     assert resp.status_code == 200
     assert not re.search(r'"\w*(_at|last_ok)"\s*:', resp.get_data(as_text=True))
+
+
+@pytest.mark.parametrize("field", ["lat", "lng", "accuracy_m", "recorded_at_ms"])
+def test_numbers_too_large_to_convert_reject_only_that_point(client, mom, db, field):
+    _, h = mom
+    for value in (10 ** 400, -10 ** 400, float("inf"), float("nan")):
+        body = _upload(client, h, [{**point(25.0, 121.5, 1), field: value}]).get_json()
+        assert body == {"stored": 0, "duplicate": 0, "ignored": 0, "rejected": 1}, value
+
+
+def test_a_point_that_arrives_while_the_list_is_reloading_is_kept_exactly_once(client, mom, db, monkeypatch):
+    from apps.find_my_family import db as app_db
+    from apps.find_my_family.state import family
+
+    member_id, h = mom
+    _upload(client, h, [point(25.0, 121.5, 10)])
+    real = app_db.recent_points
+
+    def upload_after_reading(*args):
+        rows = real(*args)
+        monkeypatch.setattr(app_db, "recent_points", real)
+        assert _upload(client, h, [point(25.0 + STEP, 121.5)]).get_json()["stored"] == 1
+        return rows
+
+    monkeypatch.setattr(app_db, "recent_points", upload_after_reading)
+    family.reload()
+    points = family.points(member_id)
+    assert [p["lat"] for p in points] == [25.0, 25.0 + STEP]
+    # 反過來:點已經寫進資料庫,重新載入先讀到了,上傳的那一邊才要加進記憶體。
+    family.add_points(member_id, [dict(points[-1])])
+    assert len(family.points(member_id)) == 2
+
+
+def _later(monkeypatch, hours):
+    from shared import timeutil
+
+    ahead = datetime.now(timezone.utc) + timedelta(hours=hours)
+    monkeypatch.setattr(timeutil, "now", lambda: ahead)
+    return int(ahead.timestamp() * 1000)
+
+
+def test_someone_who_has_not_moved_for_over_a_day_is_still_on_the_map(client, admin, mom, db, monkeypatch):
+    from apps.find_my_family.state import family
+
+    member_id, h = mom
+    at = point(25.0, 121.5)
+    _upload(client, h, [point(25.0 - STEP, 121.5, 60), at])
+    now = _later(monkeypatch, 30)
+
+    def look():
+        client.post("/api/v1/heartbeat", headers=h, json={"source": "android"})
+        row = [m for m in client.get("/api/v1/family", headers=h).get_json()["members"] if m["id"] == member_id][0]
+        assert row["status"] == "online" and row["location"]["recorded_at_ms"] == row["stay_since_ms"] == at["recorded_at_ms"]
+        trail = client.get(f"/api/v1/trail/{member_id}", headers=h).get_json()
+        assert trail["points"] == [] and trail["still_at"]["lat"] == 25.0
+
+    look()
+    # 別人送了新的點:只剩最後在的地方,重新啟動之後也還在。
+    _upload(client, admin, [{"lat": 23.0, "lng": 120.0, "recorded_at_ms": now}])
+    assert _count(db, member_id) == 1
+    family.reset_for_tests()
+    look()
+    # 手機也連不上之後,就不知道他是不是還在那裡;地圖上留著最後的位置。
+    _later(monkeypatch, 32)
+    assert client.get(f"/api/v1/trail/{member_id}", headers=h).get_json()["still_at"] is None
+    row = [m for m in client.get("/api/v1/family", headers=h).get_json()["members"] if m["id"] == member_id][0]
+    assert row["status"] == "lost" and row["location"]["lat"] == 25.0
+
+
+def test_points_on_their_way_when_the_member_is_removed_are_not_stored(client, mom, db, monkeypatch):
+    from apps.find_my_family import db as app_db
+
+    member_id, h = mom
+    real = app_db.connection
+
+    @contextmanager
+    def removed_just_before():
+        with psycopg.connect(db) as conn:
+            conn.execute("UPDATE users SET status = 'removed', removed_at = now() WHERE id = %s", (member_id,))
+        with real() as conn:
+            yield conn
+
+    monkeypatch.setattr(app_db, "connection", removed_just_before)
+    resp = _upload(client, h, [point(25.0, 121.5)])
+    assert resp.status_code == 403 and resp.get_json()["code"] == "removed"
+    assert _count(db, member_id) == 0
+
+
+def test_the_website_is_asked_for_its_location_once_the_phone_goes_quiet(client, mom, db, monkeypatch):
+    _, h = mom
+
+    def asked(source="web"):
+        return client.post("/api/v1/heartbeat", headers=h, json={"source": source}).get_json().get("send_location")
+
+    assert asked() is True, "還沒有任何位置"
+    _upload(client, h, [point(25.0, 121.5)])
+    assert asked() is False, "手機正在回報"
+    assert asked("android") is None
+    now = _later(monkeypatch, 1)
+    assert asked() is True
+    _upload(client, h, [{"lat": 25.0, "lng": 121.5, "recorded_at_ms": now}], source="web")
+    assert asked() is False, "最後的位置已經是網頁送的"

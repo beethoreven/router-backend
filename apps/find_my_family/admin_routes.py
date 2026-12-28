@@ -12,6 +12,9 @@ admin_audit_log(shared.audit_log 的 hook,只記時間、帳號、動作、對�
 - 只能刪「已移出」成員的位置點:使用中的成員本來就只留 24 小時。
 - 第一位管理員(FIND_MY_FAMILY__FIRST_ADMIN_EMAIL)不能被移出、不能拿掉管理員;
   沒有設第一位管理員時,最後一位使用中的管理員也不能被移出或拿掉管理員。
+- 後台只送出改過的欄位,並附上「was」:畫面打開時那些欄位的內容。之後被別人改成別的內容的欄位不蓋掉,回 409
+  說明是哪一個(shared.edits)。沒有附 was 的照常儲存。
+- 規則都在存檔的同一個交易裡、鎖住那幾列之後才檢查:兩位管理員同時按的時候,後到的看得到先到的結果。
 - 改完先寫資料庫,成功後重新載入記憶體裡的名單(state.family.reload()),權限在同一個請求裡就生效。
 - App 版本:每個平台的最低可用版本(強制更新)與原因,見 versions.py。
 """
@@ -23,7 +26,7 @@ import unicodedata
 
 from flask import Blueprint, g, jsonify, request
 
-from shared import payload
+from shared import edits, payload
 from shared.textutil import graphemes
 
 from . import config, db, latest_release, versions
@@ -36,17 +39,28 @@ audit.attach(bp)
 
 ADMIN_MAX_BYTES = 4 * 1024
 NAME_MAX = 20
+# 可以改的欄位,以及它在後台畫面上的名稱。
+MEMBER_FIELDS = {"display_name": "名字", "color": "代表色", "is_admin": "管理員", "status": "狀態"}
+VERSION_FIELDS = {"min_version": "最低可用版本", "force_reason": "原因", "update_url": "更新連結"}
 _EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _COLOR = re.compile(r"^#[0-9a-f]{6}$")
+
+
+@bp.errorhandler(edits.Conflict)
+def _edit_conflict(exc):
+    return error(409, "conflict", str(exc))
+
+
+def _plain(text: str, allowed: str = "") -> bool:
+    """沒有控制字元與只有一半的表情符號:資料庫存不了這些字元。allowed 是可以有的控制字元。"""
+    return not any(unicodedata.category(ch) in ("Cc", "Cs") and ch not in allowed for ch in text)
 
 
 def _clean_name(value) -> str | None:
     if not isinstance(value, str):
         return None
     name = value.strip()
-    if not name or graphemes(name) > NAME_MAX:
-        return None
-    if any(unicodedata.category(ch) in ("Cc", "Cs") for ch in name):
+    if not name or graphemes(name) > NAME_MAX or not _plain(name):
         return None
     return name
 
@@ -88,7 +102,7 @@ def add_member():
         return error(400, "bad_request", "格式不正確")
     email = body.get("email")
     email = email.strip().lower() if isinstance(email, str) else ""
-    if not _EMAIL.match(email) or len(email) > 254:
+    if not _EMAIL.match(email) or len(email) > 254 or not _plain(email):
         return error(400, "bad_email", "Email 格式不正確")
     name = _clean_name(body.get("display_name"))
     if name is None:
@@ -113,15 +127,30 @@ def add_member():
     return jsonify({"id": row[0]}), 201
 
 
-def _admin_left_after(changed_id: int, new_is_admin: bool, new_status: str) -> bool:
-    """這次修改之後還有沒有人能管理名單。"""
-    if config.get().first_admin_email:
-        return True
-    for m in family.members.values():
-        admin_flag, status = (new_is_admin, new_status) if m["id"] == changed_id else (m["is_admin"], m["status"])
-        if admin_flag and status == "active":
-            return True
-    return False
+def _member_changes(body: dict):
+    """請求裡要改的欄位,檢查過的:(changes, None);有不對的就是 (None, 錯誤的回應)。"""
+    changes = {}
+    if "display_name" in body:
+        name = _clean_name(body["display_name"])
+        if name is None:
+            return None, error(400, "bad_name", f"名字要 1 到 {NAME_MAX} 個字")
+        changes["display_name"] = name
+    if "color" in body:
+        color = _clean_color(body["color"])
+        if color is None:
+            return None, error(400, "bad_color", "顏色格式不正確")
+        changes["color"] = color
+    if "is_admin" in body:
+        if not isinstance(body["is_admin"], bool):
+            return None, error(400, "bad_request", "格式不正確")
+        changes["is_admin"] = body["is_admin"]
+    if "status" in body:
+        if body["status"] not in ("active", "removed"):
+            return None, error(400, "bad_request", "格式不正確")
+        changes["status"] = body["status"]
+    if not changes:
+        return None, error(400, "bad_request", "沒有要改的欄位")
+    return changes, None
 
 
 @bp.patch("/api/v1/admin/members/<int:member_id>")
@@ -130,55 +159,41 @@ def update_member(member_id: int):
     body = payload.read_json(request, ADMIN_MAX_BYTES)
     if not isinstance(body, dict) or not body:
         return error(400, "bad_request", "格式不正確")
-    target = family.members.get(member_id)
-    if target is None:
+    known = family.members.get(member_id)
+    if known is None:
         return error(404, "not_found", "找不到這位家人")
-    g.audit_target = target["email"]
-
-    changes = {}
-    if "display_name" in body:
-        name = _clean_name(body["display_name"])
-        if name is None:
-            return error(400, "bad_name", f"名字要 1 到 {NAME_MAX} 個字")
-        changes["display_name"] = name
-    if "color" in body:
-        color = _clean_color(body["color"])
-        if color is None:
-            return error(400, "bad_color", "顏色格式不正確")
-        changes["color"] = color
-    if "is_admin" in body:
-        if not isinstance(body["is_admin"], bool):
-            return error(400, "bad_request", "格式不正確")
-        changes["is_admin"] = body["is_admin"]
-    if "status" in body:
-        if body["status"] not in ("active", "removed"):
-            return error(400, "bad_request", "格式不正確")
-        changes["status"] = body["status"]
-    if not changes:
-        return error(400, "bad_request", "沒有要改的欄位")
+    g.audit_target = known["email"]
+    changes, problem = _member_changes(body)
+    if problem:
+        return problem
 
     first = config.get().first_admin_email
-    if first and target["email"] == first and (changes.get("is_admin") is False or changes.get("status") == "removed"):
+    if first and known["email"] == first and (changes.get("is_admin") is False or changes.get("status") == "removed"):
         return error(409, "first_admin", "第一位管理員不能被移出,也不能拿掉管理員")
-    new_admin = changes.get("is_admin", target["is_admin"])
-    new_status = changes.get("status", target["status"])
-    if (target["is_admin"] and target["status"] == "active" and (not new_admin or new_status != "active")
-            and not _admin_left_after(member_id, new_admin, new_status)):
-        return error(409, "last_admin", "至少要留一位管理員")
 
-    status_changes = "status" in changes and changes["status"] != target["status"]
-    if status_changes and target["google_sub"]:
-        # 先撤銷再改名單:撤銷失敗就整個不做(回 503,可以再按一次),不會留下已移出卻還有有效通行證的人。
-        passes.revoke(target["google_sub"])
-
-    sets, values = [], []
-    for column, value in changes.items():
-        sets.append(f"{column} = %s")
-        values.append(value)
-    if status_changes:
-        sets.append("removed_at = " + ("now()" if changes["status"] == "removed" else "NULL"))
     with db.connection() as conn:
         with conn.cursor() as cur:
+            # 連同每一位管理員一起鎖:兩位管理員同時拿掉對方時,後到的才看得到自己是最後一位。
+            cur.execute(f"SELECT {db.USER_COLUMNS} FROM users WHERE id = %s OR is_admin ORDER BY id FOR UPDATE", (member_id,))
+            rows = {m["id"]: m for m in map(db.user_row, cur.fetchall())}
+            target = rows[member_id]
+            edits.check(target, changes, body.get("was"), MEMBER_FIELDS)
+            rows[member_id] = {**target, **changes}
+            if not first and target["is_admin"] and target["status"] == "active" and not any(
+                    m["is_admin"] and m["status"] == "active" for m in rows.values()):
+                return error(409, "last_admin", "至少要留一位管理員")
+
+            status_changes = "status" in changes and changes["status"] != target["status"]
+            if status_changes and target["google_sub"]:
+                # 先撤銷再改名單:撤銷失敗就整個不做(回 503,可以再按一次),不會留下已移出卻還有有效通行證的人。
+                passes.revoke(target["google_sub"])
+
+            sets, values = [], []
+            for column, value in changes.items():
+                sets.append(f"{column} = %s")
+                values.append(value)
+            if status_changes:
+                sets.append("removed_at = " + ("now()" if changes["status"] == "removed" else "NULL"))
             cur.execute(f"UPDATE users SET {', '.join(sets)} WHERE id = %s", (*values, member_id))
     family.reload()
     return jsonify({"ok": True})
@@ -231,13 +246,15 @@ def delete_locations(member_id: int):
     if target is None:
         return error(404, "not_found", "找不到這位家人")
     g.audit_target = target["email"]
-    if target["status"] != "removed":
-        return error(409, "still_active", "只能刪除已移出成員的資料;使用中的成員只保留 24 小時")
     with db.connection() as conn:
         with conn.cursor() as cur:
+            # 鎖住他那一列再看、再刪:別的管理員剛好把他恢復的話,不能刪到他恢復之後的位置。
+            cur.execute("SELECT status FROM users WHERE id = %s FOR UPDATE", (member_id,))
+            if cur.fetchone()[0] != "removed":
+                return error(409, "still_active", "只能刪除已移出成員的資料;使用中的成員只保留 24 小時")
             cur.execute("DELETE FROM locations WHERE user_id = %s", (member_id,))
             deleted = cur.rowcount
-    family.drop_points(member_id)
+            family.drop_points(member_id)
     return jsonify({"deleted": deleted})
 
 
@@ -289,22 +306,31 @@ def update_app_version(platform: str):
     body = payload.read_json(request, ADMIN_MAX_BYTES)
     if not isinstance(body, dict):
         return error(400, "bad_request", "格式不正確")
-    min_version = body.get("min_version")
-    if versions.parse_version(min_version) is None:
+    changes = {}
+    for key in VERSION_FIELDS:
+        if key in body:
+            changes[key] = body[key].strip() if isinstance(body[key], str) else None
+    if not changes:
+        return error(400, "bad_request", "沒有要改的欄位")
+    if "min_version" in changes and versions.parse_version(changes["min_version"]) is None:
         return error(400, "bad_version", "最低可用版本要寫成 x.y.z,例如 0.2.0")
-    reason = body.get("force_reason", "")
-    url = body.get("update_url", "")
-    if not isinstance(reason, str) or len(reason.strip()) > versions.MAX_REASON:
-        return error(400, "bad_reason", f"原因要在 {versions.MAX_REASON} 字以內")
-    url = url.strip() if isinstance(url, str) else None
+    if "force_reason" in changes:
+        reason = changes["force_reason"]
+        if reason is None or len(reason) > versions.MAX_REASON:
+            return error(400, "bad_reason", f"原因要在 {versions.MAX_REASON} 字以內")
+        if not _plain(reason, allowed="\n\r\t"):
+            return error(400, "bad_reason", "原因裡有存不了的字元,請刪掉再試一次")
+    url = changes.get("update_url", "")
     if url is None or (url and not versions.is_release_url(url)):
         return error(400, "bad_url", "更新連結只能是這個 App 的 GitHub Release 頁面(…/releases/latest 或"
                                      " …/releases/tag/vX.Y.Z);留空就用最新版的頁面")
     with db.connection() as conn:
         with conn.cursor() as cur:
+            cur.execute(f"SELECT {', '.join(VERSION_FIELDS)} FROM app_versions WHERE platform = %s FOR UPDATE", (platform,))
+            edits.check(dict(zip(VERSION_FIELDS, cur.fetchone())), changes, body.get("was"), VERSION_FIELDS)
             cur.execute(
-                "UPDATE app_versions SET min_version = %s, force_reason = %s, update_url = %s,"
+                f"UPDATE app_versions SET {', '.join(f'{key} = %s' for key in changes)},"
                 " updated_at = now(), updated_by = %s WHERE platform = %s",
-                (min_version.strip(), reason.strip(), url, g.member["email"], platform))
+                (*changes.values(), g.member["email"], platform))
     family.reload()
     return jsonify({"ok": True})

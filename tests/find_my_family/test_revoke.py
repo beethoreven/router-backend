@@ -93,3 +93,19 @@ def test_signing_out_everywhere_is_capped_per_day(client, mom):
         return client.post("/api/v1/session/revoke-all", headers=headers).status_code
 
     assert [once() for _ in range(routes.REVOKE_ATTEMPTS_PER_DAY + 1)] == [200] * routes.REVOKE_ATTEMPTS_PER_DAY + [429]
+
+
+def test_a_failed_sign_out_does_not_use_up_one_of_the_day(client, mom, monkeypatch):
+    from apps.find_my_family import routes
+    from apps.find_my_family.auth import passes
+    from shared.pass_revocations import RevocationsUnavailable
+
+    def down(_sub):
+        raise RevocationsUnavailable()
+
+    _, mom_headers = mom
+    with monkeypatch.context() as patch:
+        patch.setattr(passes, "revoke", down)
+        for _ in range(routes.REVOKE_ATTEMPTS_PER_DAY):
+            assert client.post("/api/v1/session/revoke-all", headers=mom_headers).status_code == 503
+    assert client.post("/api/v1/session/revoke-all", headers=mom_headers).status_code == 200
