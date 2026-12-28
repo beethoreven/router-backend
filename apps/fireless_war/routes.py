@@ -3,7 +3,8 @@
 
     GET  /auth/status    is this token valid, and is this email a GM?   (10/min per account)
     GET  /record         find a session file by date-time       (GM, 10/min site-wide)
-    POST /record         copy the template into a new one       (GM, 3/min and 20/hour site-wide)
+    POST /record         copy the template into a new one       (GM, 3/min and 20/hour site-wide);
+                         a session that already has its file gets that one back, "existing": true
     GET  /round          one round's character table            (GM, 30/min site-wide)
     GET  /demo-record    /record for the caller's own demo copy (any Google sign-in, 30/hour, 10 per account)
     POST /demo-record    copy the demo's template               (any Google sign-in, 10/hour, 3 per account)
@@ -12,17 +13,18 @@
 
 Rate limits (rate_limits.py) are site-wide counters, not per IP: what they protect is shared — the
 Google quota (60 Sheets reads/min per service account), the Apps Script accounts, and the router's 16
-threads, which every app shares (a /record call can hold one for up to 30 s). Each route has its own
-counter. They run below the sign-in check, so unsigned requests can't use up the GMs' quota. The demo and
+threads, which every app shares (creating a file holds one for up to 45 s: a lookup, then the copy). Each
+route has its own counter. They run below the sign-in check, so unsigned requests can't use up the GMs' quota. The demo and
 /auth/status answer any Google account, so those are also counted per account: one account can't use up
 everyone's share.
 The demo's 10 rounds a minute cost up to 20 Sheets reads (opening a sheet for the first time is a read of
 its own), which with the GMs' 30 stays inside Google's 60.
 CORS preflights never reach these counters: Flask answers OPTIONS itself, without calling the view.
 
-Error bodies: {"error": message for people, "code": ...}. For an unexpected failure only our own
-human-written messages (RuntimeError, e.g. Apps Script's error text or a bad cell value) reach the
-client; anything else shows its type name, so URLs or ids inside library errors aren't echoed back.
+Error bodies: {"error": message for people, "code": ...}. Our own human-written messages (RuntimeError,
+e.g. Apps Script's error text or which cell isn't a number) reach the client as they are; for anything
+else google_access.explain says what to do, followed by the error's type name, so URLs or ids inside
+library errors aren't echoed back.
 The demo is open to any Google account, so it gets none of that: its failure messages are fixed text,
 and Apps Script's warning stays out of its answers.
 """
@@ -49,16 +51,18 @@ def _error(status: int, code: str, message: str):
 
 def _describe(exc: Exception) -> str:
     log.warning("[fireless-war] outside call failed: %s", type(exc).__name__)
-    return str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+    return str(exc) if isinstance(exc, RuntimeError) else f"{google_access.explain(exc)}({type(exc).__name__})"
 
 
 def _failure(msgs: dict, key: str, exc: Exception, *, demo: bool):
-    detail = _describe(exc)
+    # Apps Script's own message can start with the same words as ours.
+    detail = _describe(exc).removeprefix(msgs[key])
     return _error(500, "google_error", msgs[key] if demo else msgs[key] + detail)
 
 
 def register(app: Flask) -> None:
     limits = RateLimits()
+    records = record_data.Records()
 
     @app.get("/ready")
     def ready():
@@ -88,7 +92,7 @@ def register(app: Flask) -> None:
         except ValueError as e:
             return _error(400, "invalid_param", str(e))
         try:
-            spreadsheet_id = record_data.find_record(datetime_str, g.email, demo=demo)
+            spreadsheet_id = records.find(datetime_str, g.email, demo=demo)
         except Exception as e:  # noqa: BLE001 — Drive unreachable, credentials rejected…
             return _failure(msgs, "find_failed", e, demo=demo)
         if spreadsheet_id is None:
@@ -106,10 +110,13 @@ def register(app: Flask) -> None:
             return _error(400, "invalid_param", str(e))
         try:
             # g.email is the verified Google email, not anything the caller typed.
-            spreadsheet_id, warning = record_data.create_record(datetime_str, g.email, demo=demo)
+            spreadsheet_id, warning, existing = records.create(datetime_str, g.email, demo=demo)
         except Exception as e:  # noqa: BLE001 — Apps Script unreachable, wrong secret, Drive error…
             return _failure(msgs, "create_failed", e, demo=demo)
         result = {"spreadsheet_id": spreadsheet_id}
+        if existing:
+            # Still a 201: pages loaded before this field existed take anything else for a failure.
+            result["existing"] = True
         if warning:
             # The file exists; only adding the editor failed. Still a success. The warning is Apps
             # Script's own text, so only GMs get it.

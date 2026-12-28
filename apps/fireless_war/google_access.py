@@ -21,6 +21,7 @@ from collections import OrderedDict
 
 import gspread
 import requests
+from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import AuthorizedSession
 from google.oauth2.service_account import Credentials
 
@@ -37,6 +38,8 @@ MAX_SAME_NAME_FILES = 1000
 # A Google file id is letters, digits, "-" and "_". gspread puts the id into the request URL without
 # escaping it, so anything else is refused before it gets that far.
 _SPREADSHEET_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+# A range inside a tab that doesn't exist (renamed or deleted): Google answers 400 with this text.
+_NO_SUCH_TAB = re.compile(r"Unable to parse range: '?(.+?)'?!")
 # Few spreadsheets are open at once (one per game); the cap stops arbitrary ids from growing the cache.
 MAX_CACHED_SPREADSHEETS = 32
 
@@ -106,13 +109,28 @@ class ServiceAccount:
 service_account = ServiceAccount()
 
 
+class SheetError(RuntimeError):
+    """The session file can't be read as it is now; the message tells a GM what to look at."""
+
+
 def sheet_batch_read(ranges: list[str], spreadsheet_id: str) -> list[list]:
     """Read several A1 ranges (any tabs) in one Sheets API call; one 2-D list per range, in order.
 
     The quota is 60 reads a minute per service account, shared by every game, so callers combine
     everything they need into one call.
     """
-    result = service_account.spreadsheet(spreadsheet_id).values_batch_get(ranges)
+    try:
+        result = service_account.spreadsheet(spreadsheet_id).values_batch_get(ranges)
+    except (gspread.exceptions.GSpreadException, PermissionError) as exc:
+        status = _status(exc)
+        if status in (403, 404):
+            raise SheetError("場次檔案打不開,可能被刪除或移走了,請到雲端硬碟確認") from exc
+        if status == 400:
+            # Only the name of a tab we asked for is repeated, never the rest of Google's text.
+            tab = _NO_SUCH_TAB.search(str(exc))
+            if tab and any(r.replace("'", "").startswith(f"{tab[1]}!") for r in ranges):
+                raise SheetError(f"試算表裡找不到「{tab[1]}」分頁,可能被改名或刪除了") from exc
+        raise
     return [vr.get("values", []) for vr in result.get("valueRanges", [])]
 
 
@@ -127,9 +145,10 @@ def _escape_query_value(value: str) -> str:
 
 
 def find_file_by_name(name: str, folder_id: str, *, mark: str | None = None) -> str | None:
-    """The id of the first non-trashed file with this exact name in the folder, or None.
+    """The id of the oldest non-trashed file with this exact name in the folder, or None.
 
-    With `mark`, only a file whose description contains it counts.
+    With `mark`, only a file whose description contains it counts. Drive promises no order of its own, so
+    without one two files of the same name (someone copied a file by hand) would take turns being found.
     """
     query = (
         f"name = '{_escape_query_value(name)}' "
@@ -138,7 +157,8 @@ def find_file_by_name(name: str, folder_id: str, *, mark: str | None = None) -> 
     )
     resp = service_account.drive().get(
         f"{DRIVE_API_BASE}/files",
-        params={"q": query, "fields": "files(id, name, description)", "pageSize": MAX_SAME_NAME_FILES},
+        params={"q": query, "fields": "files(id, name, description)", "orderBy": "createdTime",
+                "pageSize": MAX_SAME_NAME_FILES},
         timeout=GOOGLE_TIMEOUT_SECONDS,
     )
     resp.raise_for_status()
@@ -146,6 +166,39 @@ def find_file_by_name(name: str, folder_id: str, *, mark: str | None = None) -> 
         if mark is None or mark in (file.get("description") or ""):
             return file["id"]
     return None
+
+
+def file_details(file_id: str) -> dict | None:
+    """One file's name, parents and trashed flag, or None when the service account can't see it.
+
+    Asking for a file by its id works the moment it exists; the search above needs a few seconds first.
+    """
+    resp = service_account.drive().get(
+        f"{DRIVE_API_BASE}/files/{file_id}", params={"fields": "name, parents, trashed"}, timeout=GOOGLE_TIMEOUT_SECONDS)
+    if resp.status_code in (403, 404):
+        return None
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _status(exc: BaseException | None) -> int | None:
+    """The HTTP status Google answered with, or None when it didn't answer."""
+    while exc is not None:
+        response = getattr(exc, "response", None)
+        if response is not None:
+            return response.status_code
+        exc = exc.__cause__   # gspread raises its own errors "from" the one that has the response
+    return None
+
+
+def explain(exc: Exception) -> str:
+    """What went wrong while calling Google, in words for a GM. Never the library's own text: it can hold
+    URLs and ids."""
+    if _status(exc) == 429:
+        return "Google 的讀取次數暫時用完了,請等一分鐘再試"
+    if isinstance(exc, (requests.RequestException, GoogleAuthError, gspread.exceptions.GSpreadException, OSError)):
+        return "Google 暫時連不上或沒有正常回應,請稍後再試"
+    return "發生沒料到的錯誤,請稍後再試"
 
 
 class AppsScriptError(RuntimeError):

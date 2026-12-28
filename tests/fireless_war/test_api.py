@@ -94,23 +94,28 @@ class FakeGoogle:
 
     def __init__(self, monkeypatch):
         self.files = []
+        self.searchable = True                      # Drive's search takes a few seconds to find a new file
         self.folders = {"https://script.example/exec": ("folder-1", "FirelessWar_"),
                         "https://script.example/demo/exec": ("demo-folder", "FirelessWar_Demo_")}
         monkeypatch.setattr(google_access.service_account, "drive", lambda: self)
         monkeypatch.setattr(google_access.requests, "post", self.post)
 
     @staticmethod
-    def _reply(body):
-        return types.SimpleNamespace(raise_for_status=lambda: None, json=lambda: body)
+    def _reply(body, status_code=200):
+        return types.SimpleNamespace(status_code=status_code, raise_for_status=lambda: None, json=lambda: body)
 
     def get(self, url, params, timeout):
+        if "q" not in params:                       # one file, by its id
+            file = next((f for f in self.files if url.endswith(f"/files/{f['id']}")), None)
+            return self._reply(file and {**file, "parents": [file["folder"]]}, 200 if file else 404)
         name, folder = re.fullmatch(r"name = '(.*)' and '(.*)' in parents and trashed = false", params["q"]).groups()
-        return self._reply({"files": [f for f in self.files if (f["name"], f["folder"]) == (name, folder)]})
+        return self._reply({"files": [f for f in self.files if (f["name"], f["folder"]) == (name, folder)
+                                      and self.searchable and not f["trashed"]]})
 
     def post(self, url, json, timeout):
         folder, prefix = self.folders[url]
         self.files.append({"id": f"file-{len(self.files) + 1}", "name": prefix + json["datetime"], "folder": folder,
-                           "description": json.get("description")})
+                           "description": json.get("description"), "trashed": False})
         return self._reply({"statusCode": 200, "spreadsheet_id": self.files[-1]["id"]})
 
 
@@ -136,6 +141,34 @@ def test_a_demo_copy_renamed_like_a_real_session_is_never_found_by_a_gm(client, 
     client.post(f"{P}/demo-record?datetime=2026_07_01_18_30", headers=STRANGER)
     google.files[0]["name"] = "FirelessWar_2026_07_01_18_30"
     assert client.get(f"{P}/record?datetime=2026_07_01_18_30", headers=GM).status_code == 404
+
+
+@pytest.mark.parametrize("path,headers", [("/record", GM), ("/demo-record", STRANGER)])
+def test_a_session_gets_one_file_however_often_it_is_created(client, monkeypatch, path, headers):
+    google = FakeGoogle(monkeypatch)
+    google.searchable = False
+    url, copy = f"{P}{path}?datetime=2026_07_01_18_30", google.post
+    copying, release = threading.Event(), threading.Event()
+
+    def slow_copy(*args, **kwargs):
+        copying.set()
+        release.wait(5)
+        return copy(*args, **kwargs)
+
+    monkeypatch.setattr(google_access.requests, "post", slow_copy)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(lambda: client.application.test_client().post(url, headers=headers).get_json())
+        assert copying.wait(5)
+        second = pool.submit(lambda: client.application.test_client().post(url, headers=headers).get_json())
+        release.set()
+        assert first.result() == {"spreadsheet_id": "file-1"}
+        assert second.result() == {"spreadsheet_id": "file-1", "existing": True}
+    assert len(google.files) == 1
+    # Found right away, although Drive's search can't see it yet; gone once it is in the trash.
+    assert client.get(url, headers=headers).get_json() == {"spreadsheet_id": "file-1"}
+    google.files[0]["trashed"] = True
+    assert client.get(url, headers=headers).status_code == 404
+    assert client.post(url, headers=headers).get_json() == {"spreadsheet_id": "file-2"}
 
 
 def test_get_record_not_found_and_bad_datetime(client, monkeypatch):
@@ -197,6 +230,7 @@ def test_create_record_sends_the_verified_email_and_returns_the_warning(client, 
         calls.append((url, json, timeout))
         return Reply()
 
+    monkeypatch.setattr(google_access, "find_file_by_name", lambda name, folder, mark=None: None)
     monkeypatch.setattr(google_access.requests, "post", fake_post)
     resp = client.post(f"{P}/record?datetime=2026_07_01_18_30&editor_email=evil@example.com",
                        headers={"Authorization": "Bearer tok:GM@example.com"})
@@ -238,6 +272,7 @@ def test_demo_failures_are_fixed_text(client, monkeypatch):
         assert resp.get_json()["error"] == routes.DEMO_MESSAGES[key]
 
     # A GM still sees Apps Script's own message.
+    monkeypatch.setattr(google_access, "find_file_by_name", lambda name, folder: None)
     gm = client.post(f"{P}/record?datetime=2026_07_01_18_30", headers=GM).get_json()
     assert "owner-folder-detail" in gm["error"]
 
@@ -250,6 +285,7 @@ def test_apps_script_failure_message_reaches_the_gm(client, monkeypatch):
         def json(self):
             return {"statusCode": 403, "error": "密語不正確"}
 
+    monkeypatch.setattr(google_access, "find_file_by_name", lambda name, folder: None)
     monkeypatch.setattr(google_access.requests, "post", lambda url, json, timeout: Reply())
     resp = client.post(f"{P}/record?datetime=2026_07_01_18_30", headers=GM)
     assert resp.status_code == 500 and "密語不正確" in resp.get_json()["error"]
@@ -304,6 +340,13 @@ def test_round_bad_params_and_bad_cells(client, monkeypatch):
     monkeypatch.setattr(google_access, "sheet_batch_read", lambda ranges, sid: _sheet(bad))
     resp = client.get(f"{P}/round?day=1st&type=Morning&spreadsheet_id=s", headers=GM)
     assert resp.status_code == 500 and "儲存格數值無法轉成數字" in resp.get_json()["error"]
+
+
+def test_a_bad_cell_is_named_by_its_tab_and_address(client, monkeypatch):
+    rows = [MORNING_ROWS[0], [], ["鬼怒川新助", "K", "0", "0", "1", "0", "0", "", "#REF!", "1"]]
+    monkeypatch.setattr(google_access, "sheet_batch_read", lambda ranges, sid: _sheet(rows))
+    body = client.get(f"{P}/round?day=2nd&type=Morning&spreadsheet_id=s", headers=GM).get_json()
+    assert "「2ndDayMorning」分頁的 I6 是「#REF!」" in body["error"]
 
 
 def test_demo_round_uses_the_generic_names(client, monkeypatch):
@@ -385,16 +428,17 @@ def test_a_request_counts_while_it_is_still_being_answered(client, monkeypatch):
         release.wait(5)
         return "new-sid", None
 
+    monkeypatch.setattr(google_access, "find_file_by_name", lambda name, folder: None)
     monkeypatch.setattr(google_access, "create_via_apps_script", slow_copy)
 
-    def create():
-        return client.application.test_client().post(f"{P}/record?datetime=2026_07_01_18_30", headers=GM).status_code
+    def create(minute):   # four different sessions: requests for the same one wait for each other
+        return client.application.test_client().post(f"{P}/record?datetime=2026_07_01_18_3{minute}", headers=GM).status_code
 
     with ThreadPoolExecutor(3) as pool:
-        running = [pool.submit(create) for _ in range(3)]
+        running = [pool.submit(create, minute) for minute in range(3)]
         try:
             assert all(entered.acquire(timeout=5) for _ in running)
-            assert create() == 429, "3 a minute, and three are already under way"
+            assert create(3) == 429, "3 a minute, and three are already under way"
         finally:
             release.set()
         assert [f.result() for f in running] == [201] * 3
@@ -448,13 +492,17 @@ def test_get_record_limit_is_site_wide_and_rejected_sign_ins_dont_use_it(client,
 
 
 def _apps_script_ok(monkeypatch):
+    created = []
+
     class Reply:
         def raise_for_status(self):
             pass
 
         def json(self):
+            created.append("new-sid")
             return {"statusCode": 200, "spreadsheet_id": "new-sid"}
 
+    monkeypatch.setattr(google_access, "find_file_by_name", lambda name, folder: created[-1] if created else None)
     monkeypatch.setattr(google_access.requests, "post", lambda url, json, timeout: Reply())
 
 
@@ -499,9 +547,9 @@ def test_auth_status_limit_is_per_account(client, clock):
 
 
 def test_preflights_never_use_a_counter(client, monkeypatch):
+    _apps_script_ok(monkeypatch)
     monkeypatch.setattr(google_access, "find_file_by_name", lambda name, folder: "sid")
     monkeypatch.setattr(google_access, "sheet_batch_read", lambda ranges, sid: _sheet([]))
-    _apps_script_ok(monkeypatch)
     paths = ["/auth/status", "/record?datetime=2026_07_01_18_30", "/round?day=1st&type=Morning&spreadsheet_id=s"]
     for path in paths:
         for _ in range(40):
