@@ -8,8 +8,8 @@
     users            家人名單。email 由管理員加入;第一次登入時綁定 Google 帳號編號(google_sub),
                      之後只認這個編號,email 換了主人也登不進來。
                      status:active(使用中)/ removed(已移出:不能登入、不能上傳,資料保留)。
-    locations        位置點。只有 active 成員超過 24 小時的點會被刪(寫入時順便刪);
-                     removed 成員的點保留,直到管理員在後台刪除。
+    locations        位置點。只有 active 成員超過 24 小時的點會被刪(寫入時順便刪),每個人最後的一個點
+                     留著;removed 成員的點全部保留,直到管理員在後台刪除。
     login_attempts   登入紀錄:時間、email、結果。不記 IP。保留 30 天(寫入時順便刪)。
     app_versions     每個平台的最低可用版本、強制更新的原因與更新連結(versions.py)。
     admin_audit_log  管理員的操作紀錄(shared.audit_log)。
@@ -110,19 +110,26 @@ def user_by_email(cur, email: str) -> dict | None:
 def recent_points(cur, since: datetime, per_member: int) -> list[tuple]:
     """active 成員從 since 起的點,依成員與時間排序:(user_id, lat, lng, accuracy_m, recorded_at, source)。
 
-    每個人最多讀最新的 per_member 個:全部都會放進記憶體,不能讓資料表裡有多少就讀多少。
+    since 之後沒有點的人,讀他最後的一個點。每個人最多讀最新的 per_member 個:全部都會放進記憶體,不能讓資料表裡有多少就讀多少。
     """
     cur.execute(
         "SELECT u.id, p.lat, p.lng, p.accuracy_m, p.recorded_at, p.source"
         "  FROM users u CROSS JOIN LATERAL ("
         "       SELECT lat, lng, accuracy_m, recorded_at, source FROM locations"
-        "        WHERE user_id = u.id AND recorded_at >= %s"
+        "        WHERE user_id = u.id AND recorded_at >="
+        "              least(%s, (SELECT max(recorded_at) FROM locations WHERE user_id = u.id))"
         "        ORDER BY recorded_at DESC LIMIT %s) p"
         " WHERE u.status = 'active'"
         " ORDER BY u.id, p.recorded_at",
         (since, per_member),
     )
     return cur.fetchall()
+
+
+def hold_active(cur, user_id: int) -> bool:
+    """這個人現在還是使用中的成員嗎。是的話,這個交易結束之前不會被移出(移出的那一邊會等)。"""
+    cur.execute("SELECT 1 FROM users WHERE id = %s AND status = 'active' FOR SHARE", (user_id,))
+    return cur.fetchone() is not None
 
 
 def insert_points(cur, user_id: int, points: list[dict]) -> list[dict]:
@@ -142,10 +149,13 @@ def insert_points(cur, user_id: int, points: list[dict]) -> list[dict]:
 
 
 def prune_active_points(cur, before: datetime) -> None:
-    """刪掉 active 成員在 before 之前的點。removed 成員的點保留(管理員手動刪除)。"""
+    """刪掉 active 成員在 before 之前的點,每個人最後的一個點留著:一直待在同一個地方的人沒有新的點,
+    刪掉它,地圖上就看不到他了。removed 成員的點全部保留(管理員手動刪除)。"""
     cur.execute(
         "DELETE FROM locations l USING users u"
-        " WHERE u.id = l.user_id AND u.status = 'active' AND l.recorded_at < %s",
+        " WHERE u.id = l.user_id AND u.status = 'active' AND l.recorded_at < %s"
+        "   AND EXISTS (SELECT 1 FROM locations newer"
+        "                WHERE newer.user_id = l.user_id AND newer.recorded_at > l.recorded_at)",
         (before,),
     )
 
