@@ -18,13 +18,20 @@
 
     記人  所有人加起來一天最多 RECORDS_PER_DAY 次，同一個人一天最多一次（_RECORD_EVERY）
     刪人  表裡有他才連（_rows）。要先記過才有得刪，所以「記」有上限，「刪」就有上限
+
+## 離開的人一定要刪掉
+
+離開的事件 LINE 只送一次，錯過就要等 90 天。兩種會漏掉的情況：
+
+    刪的時候資料庫連不上      留在 _owed，下一次連得上（記人、查名單、刪別人）時先刪掉
+    記到一半他就離開了        先處理完的是「離開」，那時表裡還沒有他；記完之後再對一次時間（has_left）
 """
 
 from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Iterable
 from datetime import datetime
 
 from shared.quota import DailyCounter
@@ -49,12 +56,22 @@ _RECORD_EVERY = 86400
 # userId → 這個行程上次記他的時刻（monotonic）。重新部署後會清空，那時每個人再記一次而已。
 # 多條執行緒同時處理 webhook，清舊的時候要走過整份，所以要鎖。
 _recorded: dict[str, float] = {}
-_recorded_lock = threading.Lock()
+_recorded_lock = threading.RLock()
+# 正在記的人。他同時送來好幾句時只有第一句去記，不然每一句都會用掉一次當天的次數。
+_recording: set[str] = set()
+
+# 離開了的：(userId, groupId)。None 是「不管哪個群組」（封鎖 bot）或「不管是誰」（bot 被移出群組）。
+_Left = tuple[str | None, str | None]
+# → 離開那個事件的時刻（毫秒）。最多記 _LEFT_MAX 筆，忘掉最舊的：有人可以一直反覆進出。
+_left: dict[_Left, int] = {}
+_LEFT_MAX = 1000
 
 # 表裡有誰：userId → 記在哪個群組。第一次要刪人時從資料庫讀一次，之後跟著這個行程的寫入更新。
 # 可以多、不能少：多的（已經在別處刪掉的）只會讓刪除白連一次，少了就會該刪的沒刪。
 _rows: dict[str, str | None] | None = None
 _rows_lock = threading.Lock()
+# 該刪、還沒刪成的（資料庫連不上），最多 _LEFT_MAX 筆。跟 _rows 用同一把鎖。
+_owed: list[_Left] = []
 
 
 def already_recorded(line_user_id: str) -> bool:
@@ -62,6 +79,36 @@ def already_recorded(line_user_id: str) -> bool:
     with _recorded_lock:
         at = _recorded.get(line_user_id)
     return at is not None and time.monotonic() - at < _RECORD_EVERY
+
+
+def claim(line_user_id: str) -> bool:
+    """這個人現在要不要記。一天之內記過了、或另一則訊息正在記他，是 False；是 True 的記完要 release。"""
+    with _recorded_lock:
+        if line_user_id in _recording or already_recorded(line_user_id):
+            return False
+        _recording.add(line_user_id)
+        return True
+
+
+def release(line_user_id: str) -> None:
+    with _recorded_lock:
+        _recording.discard(line_user_id)
+
+
+def mark_left(line_user_id: str | None, group_id: str | None, at: int) -> None:
+    """記下誰在什麼時刻離開了哪個群組（None 的意思見 _Left）。要在刪除之前呼叫。"""
+    key = (line_user_id, group_id)
+    with _recorded_lock:
+        _left[key] = max(at, _left.pop(key, at))
+        while len(_left) > _LEFT_MAX:
+            del _left[next(iter(_left))]
+
+
+def has_left(line_user_id: str, group_id: str | None, at: int) -> bool:
+    """at 那一刻（或更晚）他離開了這個群組。之後又回來的，事件的時刻比較晚，不算。"""
+    with _recorded_lock:
+        return any(_left.get(key, at - 1) >= at
+                   for key in ((line_user_id, group_id), (line_user_id, None), (None, group_id)))
 
 
 def daily_limit_reached() -> bool:
@@ -85,13 +132,46 @@ def _prune(cur) -> None:
                 (KEEP_DAYS,))
 
 
+def _covers(left: _Left, line_user_id: str, group_id: str | None) -> bool:
+    who, where = left
+    return who in (None, line_user_id) and where in (None, group_id)
+
+
+def _owing() -> list[_Left]:
+    """該刪、還沒刪成的有哪些。要在開連線之前拿：等鎖的時候不能佔著連線的名額。"""
+    with _rows_lock:
+        return list(_owed)
+
+
+def _pay(cur, owed: list[_Left]) -> None:
+    """把 owed 刪掉。交易成功之後要呼叫 _paid 劃掉。"""
+    for who, where in owed:
+        cur.execute("DELETE FROM group_speakers WHERE (%s::text IS NULL OR line_user_id = %s)"
+                    "   AND (%s::text IS NULL OR group_id = %s)", (who, who, where, where))
+
+
+def _paid(owed: list[_Left]) -> None:
+    with _rows_lock:
+        _owed[:] = [left for left in _owed if left not in owed]
+    _forget_recorded(who for who, _ in owed if who)
+
+
+def _forget_recorded(line_user_ids: Iterable[str]) -> None:
+    """這個行程也要忘掉：不然他再說話時會被當成「今天記過了」而不再記。"""
+    with _recorded_lock:
+        for uid in line_user_ids:
+            _recorded.pop(uid, None)
+
+
 def record(line_user_id: str, group_id: str | None, name: str | None, via: str) -> None:
     """via 是 'message'（說了話）或 'joined'（剛加入）。今天的次數用完了就不記。"""
     if not _records.try_take(_EVERYONE):
         return
+    owed = _owing()
     try:
         with connection.connection() as conn:
             with conn.cursor() as cur:
+                _pay(cur, owed)     # 先刪再寫：他可能就是離開之後又回來的
                 cur.execute(
                     """
                     INSERT INTO group_speakers (line_user_id, name, group_id, via)
@@ -109,59 +189,58 @@ def record(line_user_id: str, group_id: str | None, name: str | None, via: str) 
     except Exception:
         _records.give_back(_EVERYONE)   # 沒記成，不算一次：資料庫回來之後要能再記
         raise
+    _paid(owed)
     with _rows_lock:
         if _rows is not None:
             _rows[line_user_id] = group_id
     _remember(line_user_id)
 
 
-def _delete(match: Callable[[str, str | None], bool], sql: str, params: tuple) -> None:
-    """表裡有符合 match(userId, groupId) 的人，才連資料庫執行 sql 把他們刪掉。"""
+def _delete(left: list[_Left]) -> None:
+    """刪掉這些離開的人。表裡沒有他們、也沒有欠著沒刪的，就不連資料庫。"""
     global _rows
+
+    def recorded(each: _Left) -> bool:
+        return any(_covers(each, uid, gid) for uid, gid in _rows.items())
+
     # 讀整張表的時候也握著鎖：record 寫完要拿到同一把鎖才更新 _rows，同時進行也不會漏掉剛寫的那一列。
     with _rows_lock:
+        new = [each for each in left if each not in _owed]
         if _rows is None:
+            # 還不知道表裡有誰。讀不到（拋錯）的話先全部欠著；讀到了，只留表裡真的有的。
+            _owed.extend(new)
+            del _owed[:-_LEFT_MAX]
             with connection.connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute("SELECT line_user_id, group_id FROM group_speakers")
                     _rows = dict(cur.fetchall())
-        gone = {uid: gid for uid, gid in _rows.items() if match(uid, gid)}
+            _owed[:] = [each for each in _owed if recorded(each)]
+        else:
+            _owed.extend(each for each in new if recorded(each))
+        # 刪之前就先從 _rows 拿掉：他要是馬上又回來，record 會再加上去，不能被這裡後來才拿掉。
+        gone = [uid for uid, gid in _rows.items() if any(_covers(each, uid, gid) for each in _owed)]
         for uid in gone:
             del _rows[uid]
-    if not gone:
+        owed = list(_owed)
+    _forget_recorded(gone)
+    if not owed:
         return
-    try:
-        with connection.connection() as conn:
-            with conn.cursor() as cur:
-                _prune(cur)
-                cur.execute(sql, params)
-    except Exception:
-        with _rows_lock:
-            _rows = {**gone, **_rows}   # 沒刪成：放回去，下一個事件會再試
-        raise
-    # 這個行程也要忘掉：不然他再說話時會被當成「今天記過了」而不再記。
-    with _recorded_lock:
-        for uid in gone:
-            _recorded.pop(uid, None)
+    with connection.connection() as conn:
+        with conn.cursor() as cur:
+            _prune(cur)
+            _pay(cur, owed)
+    _paid(owed)
 
 
 def forget(line_user_ids: list[str], *, group_id: str | None = None) -> None:
     """刪掉這些人。給 group_id 時，只刪記在那個群組底下的（離開一個群組，可能還在別的群組）。"""
-    if not line_user_ids:
-        return
-    if group_id is None:
-        _delete(lambda uid, gid: uid in line_user_ids,
-                "DELETE FROM group_speakers WHERE line_user_id = ANY(%s)", (line_user_ids,))
-    else:
-        _delete(lambda uid, gid: uid in line_user_ids and gid == group_id,
-                "DELETE FROM group_speakers WHERE line_user_id = ANY(%s) AND group_id = %s",
-                (line_user_ids, group_id))
+    if line_user_ids:
+        _delete([(uid, group_id) for uid in line_user_ids])
 
 
 def forget_group(group_id: str) -> None:
     """bot 被移出這個群組：刪掉記在這個群組底下的所有人。"""
-    _delete(lambda uid, gid: gid == group_id,
-            "DELETE FROM group_speakers WHERE group_id = %s", (group_id,))
+    _delete([(None, group_id)])
 
 
 def pending() -> list[tuple[str | None, str, str, datetime]]:
@@ -170,8 +249,10 @@ def pending() -> list[tuple[str | None, str, str, datetime]]:
     ★ 開通的人是查的時候才刪（_prune），不是開通的時候：開通是管理者直接下 SQL，這裡不會知道。
       下面的 NOT EXISTS 在 _prune 之後其實篩不掉任何人，留著是讓這一句自己就是對的。
     """
+    owed = _owing()
     with connection.connection() as conn:
         with conn.cursor() as cur:
+            _pay(cur, owed)
             _prune(cur)
             cur.execute(
                 """
@@ -183,4 +264,6 @@ def pending() -> list[tuple[str | None, str, str, datetime]]:
                  LIMIT 20
                 """
             )
-            return cur.fetchall()
+            people = cur.fetchall()
+    _paid(owed)
+    return people

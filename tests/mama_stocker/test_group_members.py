@@ -318,3 +318,78 @@ def test_people_recorded_before_a_restart_are_still_deleted(mama_stocker_db):
     speakers._recorded.clear()
     speakers.forget([NEW], group_id=GROUP)
     assert _rows(mama_stocker_db) == [OTHER]
+
+
+# ── 記人的時候他離開了、刪人的時候資料庫連不上 ─────────────────────
+
+def _says(uid, at, group=GROUP):
+    return {"type": "message", "timestamp": at, "source": _in_group(uid, group)}
+
+
+LEAVING = [
+    lambda at: {"type": "memberLeft", "timestamp": at, "source": _in_group(),
+                "left": {"members": [{"type": "user", "userId": NEW}]}},
+    lambda at: {"type": "unfollow", "timestamp": at, "source": {"type": "user", "userId": NEW}},
+    lambda at: {"type": "leave", "timestamp": at, "source": _in_group()},
+]
+
+
+def test_only_one_of_several_messages_sent_at_once_is_recorded(db_calls, monkeypatch):
+    def name_while_another_message_arrives(gid, uid):
+        handler.track_group_members(_says(NEW, 2))
+        return "某人"
+    monkeypatch.setattr(client, "group_member_name", name_while_another_message_arrives)
+    handler.track_group_members(_says(NEW, 1))
+    assert db_calls == [("record", NEW, GROUP, "某人", "message")]
+
+
+def test_a_failed_record_can_be_tried_again(db_calls, monkeypatch):
+    def down(*_):
+        raise ConnectionError("連不上")
+    monkeypatch.setattr(speakers, "record", down)
+    with pytest.raises(ConnectionError):
+        handler.track_group_members(_says(NEW, 1))
+    assert speakers.claim(NEW)
+
+
+@pytest.mark.parametrize("leaving", LEAVING)
+def test_someone_who_leaves_while_being_recorded_is_deleted(mama_stocker_db, monkeypatch, leaving):
+    """查名字的那幾秒，他離開的事件先處理完了：那時表裡還沒有他，要等記完再刪。"""
+    def name_while_leaving(gid, uid):
+        handler.track_group_members(leaving(2))
+        return "某人"
+    monkeypatch.setattr(client, "group_member_name", name_while_leaving)
+    handler.track_group_members(_says(NEW, 1))
+    assert _rows(mama_stocker_db) == []
+    # 更早的那句話後來才送到，不記；之後又回來說話，照常記。
+    monkeypatch.setattr(client, "group_member_name", lambda gid, uid: "某人")
+    handler.track_group_members(_says(NEW, 1))
+    assert _rows(mama_stocker_db) == []
+    handler.track_group_members(_says(NEW, 3))
+    assert _rows(mama_stocker_db) == [NEW]
+
+
+@pytest.mark.parametrize("known", [True, False])     # 這個行程知不知道表裡有誰
+@pytest.mark.parametrize("leaving", LEAVING)
+def test_leaving_while_the_database_is_down_is_made_up_for_later(mama_stocker_db, monkeypatch, leaving, known):
+    speakers.record(NEW, GROUP, None, "message")
+    speakers.record(OTHER, GROUP_B, None, "message")
+    if known:
+        speakers.forget(["U" + "9" * 32])
+    working = connection.connection
+
+    def down():
+        raise ConnectionError("連不上")
+    monkeypatch.setattr(connection, "connection", down)
+    with pytest.raises(ConnectionError):
+        handler.track_group_members(leaving(1))
+    monkeypatch.setattr(connection, "connection", working)
+    assert [r[1] for r in speakers.pending()] == [OTHER]
+    assert _rows(mama_stocker_db) == [OTHER]
+    assert speakers._owed == []
+
+
+def test_memory_of_who_left_does_not_grow_forever():
+    for i in range(speakers._LEFT_MAX + 5):
+        speakers.mark_left(f"U{i:032x}", GROUP, i)
+    assert len(speakers._left) == speakers._LEFT_MAX

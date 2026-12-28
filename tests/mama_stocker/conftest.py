@@ -26,13 +26,15 @@ def mama_stocker_config():
     """每個測試都從乾淨的設定與記憶體狀態開始（不需要 router 的測試也讀得到 config.get()）。"""
     from apps.mama_stocker import app, config
     from apps.mama_stocker.db import connection, speakers, users
+    from apps.mama_stocker.line_utils import events
     from apps.mama_stocker.stock_utils import sources
 
     config.set_current(config.StockerConfig(
         line_channel_secret="test-secret", line_channel_access_token="test-token",
         database_url="postgresql://test.invalid/test", start_warm_up=False))
     users._allowed, users._expires_at, users._loaded_at = None, 0.0, 0.0
-    speakers._recorded.clear()
+    for memory in (speakers._recorded, speakers._recording, speakers._left, speakers._owed, events._seen):
+        memory.clear()
     speakers._rows = None
     for counter in (users._stranger_reloads, speakers._records, app._dry_runs):
         counter.clear()

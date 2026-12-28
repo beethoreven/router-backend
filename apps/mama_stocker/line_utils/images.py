@@ -33,6 +33,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 
 from ..stock_utils import market
 
@@ -123,7 +124,7 @@ _WAIT_SECONDS = 25
 
 
 def render(spec: str) -> bytes | None:
-    """spec → PNG。代號查不到、或等太久，就回 None。"""
+    """spec → PNG。沒有這個代號是 None；資料抓不到、或等太久就拋錯。"""
     sym = market.by_code(spec[1:])
     if sym is None:
         return None
@@ -138,8 +139,7 @@ def render(spec: str) -> bytes | None:
     with _guard:
         lock = _drawing.setdefault(key, threading.Lock())
     if not lock.acquire(timeout=_WAIT_SECONDS):
-        print(f"[trend] {sym.code} 等了 {_WAIT_SECONDS} 秒還在畫，放棄", flush=True)
-        return None
+        raise TimeoutError(f"{sym.code} 等了 {_WAIT_SECONDS} 秒還在畫")
     try:
         png = _drawn.get(key)
         if png is None:
@@ -161,6 +161,15 @@ def render(spec: str) -> bytes | None:
         return png
     finally:
         lock.release()
+
+
+@lru_cache(maxsize=32)
+def unavailable(spec: str) -> bytes:
+    """畫不出來時給使用者看的圖。只寫代號：名稱也在官方的表上，這時不一定查得到。"""
+    from . import draw
+
+    return draw.notice_png(f"{spec[1:]} 走勢", [
+        "現在查不到資料，可能是證交所或櫃買中心的網站暫時連不上，", "請稍後再問一次。"])
 
 
 def _store(key: tuple, png: bytes) -> None:

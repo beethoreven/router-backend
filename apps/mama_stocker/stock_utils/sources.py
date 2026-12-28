@@ -39,6 +39,12 @@
 
   所以這裡有三道：下載放到另一條執行緒、等不到就放棄（_DEADLINE）；等鎖也有
   期限；剛失敗過的 30 秒內直接回失敗，不要每個請求都再等一次。
+
+## 看不懂的不當成「沒有」
+
+★ 官方回的不一定是資料：空的表、「查詢太頻繁」的說明頁、日期換了寫法。這些都是 HTTP 200，照舊解析的話
+  每一筆都讀不到，變成「近兩年沒有配息」「尚未上市」「沒有這支股票」，而且會照快取的期限記上好幾個小時。
+  所以：整份看不懂就當作失敗（_each、_filled、_twse_rows），只有明說查無資料的才是沒有；一列缺欄位只跳過那一列。
 """
 
 from __future__ import annotations
@@ -273,6 +279,62 @@ def number(s) -> float | None:
         return None
 
 
+def _read(parse, s):
+    """parse(s)，沒有數字的（空白、'-'）是 None。
+
+    ★ 有數字卻看不懂就拋錯，不當成沒有（見開頭「看不懂的不當成『沒有』」）。
+    """
+    value = parse(s)
+    if value is None and re.search(r"\d", str(s or "")):
+        raise ValueError("官方的資料換了寫法")
+    return value
+
+
+def _each(rows, read) -> list:
+    """一列一列讀。read 回 None 是用不到的列；看不懂的那一列跳過，其他的照用。
+
+    ★ 有看不懂的、又沒有讀到任何一列，就是整份換了寫法，拋錯。
+    """
+    out, broken = [], None
+    for r in rows:
+        try:
+            got = read(r)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+            broken = exc
+            continue
+        if got is not None:
+            out.append(got)
+    if broken is not None and not out:
+        raise ValueError(f"沒有一列看得懂（{type(broken).__name__}）")
+    return out
+
+
+def _filled(table: dict) -> dict:
+    """全市場的表不可能是空的：空的就是官方還沒準備好，當作失敗。"""
+    if not table:
+        raise ValueError("官方給了空的表")
+    return table
+
+
+def _by_code(pairs) -> dict[str, list[dict]]:
+    """[(代號, 一次配息)] → {代號: [一次配息]}"""
+    out: dict[str, list[dict]] = {}
+    for code, payout in pairs:
+        out.setdefault(code, []).append(payout)
+    return out
+
+
+_NO_DATA = re.compile(r"查無|無資料|沒有符合")
+
+
+def _twse_rows(data: dict) -> list:
+    """證交所網站的回應 → 每一列。查無資料是空的，其他的說明（例如查詢太頻繁）拋錯。"""
+    rows = data.get("data")
+    if rows is None and data.get("stat") != "OK" and not _NO_DATA.search(str(data.get("stat"))):
+        raise ValueError(f"證交所回的不是資料：{data.get('stat')}"[:100])
+    return rows or []
+
+
 # ── 全市場：代號、名稱、收盤價 ───────────────────────────────────
 
 def _day(rows: list[dict]):
@@ -292,10 +354,9 @@ def twse_quotes() -> dict[str, dict]:
     def load():
         rows = _get_json("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL")
         day = _day(rows)
-        out = {r["Code"].strip(): {"name": r["Name"].strip(), "close": number(r["ClosingPrice"]),
-                                   "date": day(r)}
-               for r in rows}
-        return _dated(out, (v["date"] for v in out.values()))
+        out = dict(_each(rows, lambda r: (r["Code"].strip(), {
+            "name": r["Name"].strip(), "close": number(r.get("ClosingPrice")), "date": day(r)})))
+        return _dated(_filled(out), (v["date"] for v in out.values()))
     return _cached(("twse_quotes",), _TTL, load, fresh=_dated_fresh)
 
 
@@ -304,10 +365,9 @@ def tpex_quotes() -> dict[str, dict]:
     def load():
         rows = _get_json("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes")
         day = _day(rows)
-        out = {r["SecuritiesCompanyCode"].strip():
-               {"name": r["CompanyName"].strip(), "close": number(r["Close"]), "date": day(r)}
-               for r in rows}
-        return _dated(out, (v["date"] for v in out.values()))
+        out = dict(_each(rows, lambda r: (r["SecuritiesCompanyCode"].strip(), {
+            "name": r["CompanyName"].strip(), "close": number(r.get("Close")), "date": day(r)})))
+        return _dated(_filled(out), (v["date"] for v in out.values()))
     # 這一包有 4.6 MB（連權證都在裡面），Render 上實測要 6～7 秒，貼著預設的
     # 8 秒期限，所以給它寬一點。
     return _cached(("tpex_quotes",), _TTL, load, deadline=25, fresh=_dated_fresh)
@@ -315,21 +375,25 @@ def tpex_quotes() -> dict[str, dict]:
 
 # ── 全市場：官方殖利率（只有個股，ETF 不在裡面）─────────────────
 
+def _yields(rows: list[dict], code: str, ratio: str) -> _Dated:
+    """{代號: 殖利率}。code、ratio 是欄位名稱，兩個市場的不一樣。"""
+    def read(r):
+        y = number(r.get(ratio))
+        return None if y is None else (r[code].strip(), y)
+    return _dated(_filled(dict(_each(rows, read))), map(_day(rows), rows))
+
+
 def twse_yields() -> dict[str, float]:
     def load():
         rows = _get_json("https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL")
-        out = {r["Code"].strip(): y for r in rows
-               if (y := number(r["DividendYield"])) is not None}
-        return _dated(out, map(_day(rows), rows))
+        return _yields(rows, "Code", "DividendYield")
     return _cached(("twse_yields",), _TTL, load, fresh=_dated_fresh)
 
 
 def tpex_yields() -> dict[str, float]:
     def load():
         rows = _get_json("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis")
-        out = {r["SecuritiesCompanyCode"].strip(): y for r in rows
-               if (y := number(r["YieldRatio"])) is not None}
-        return _dated(out, map(_day(rows), rows))
+        return _yields(rows, "SecuritiesCompanyCode", "YieldRatio")
     return _cached(("tpex_yields",), _TTL, load, fresh=_dated_fresh)
 
 
@@ -418,6 +482,10 @@ def yahoo_quote(market: str, code: str) -> dict | None:
 _ROW = re.compile(r"<tr[^>]*>(.*?)</tr>", re.S)
 _CELL = re.compile(r"<td[^>]*>(.*?)</td>", re.S)
 _TAG = re.compile(r"<[^>]+>")
+# 特別股的代號是普通股的後面多一個字母，例如 2881A；有的再多一個數字，例如 2887Z1。
+_PREFERRED = re.compile(r"\d{4}[A-Z]\d?")
+# 網站不給資料時的說明頁。
+_BLOCKED = re.compile(r"頻繁|無法執行|無法呈現|CANNOT BE ACCESSED")
 
 
 def mops_dividends(market: str, year: int) -> dict[str, list[dict]]:
@@ -429,7 +497,10 @@ def mops_dividends(market: str, year: int) -> dict[str, list[dict]]:
     ★ 這一支回的是網頁表格不是 JSON，欄位靠位置認（2026-10-04 的版面）：
         0 代號  7 盈餘配的現金  8 公積配的現金  9 特別股的現金
         10 除息交易日  11 現金股利發放日
-      哪天版面改了，這裡會安靜地解不出東西——所以解出來是空的就當失敗。
+      哪天版面改了，這裡會安靜地解不出東西——所以解出來是空的就當失敗。今年的表在年初可能真的
+      是空的，但要是網頁明說查無資料、或真的有那張表。
+    ★ 7 與 8 是普通股的，9 是特別股的，不能全部加起來：會告訴持有普通股的人一個領不到的金額。
+      特別股自己的那一列（代號見 _PREFERRED）才算 9。
     """
     def load():
         r = requests.post(
@@ -439,18 +510,19 @@ def mops_dividends(market: str, year: int) -> dict[str, list[dict]]:
             headers=_UA, timeout=_TIMEOUT,
         )
         r.raise_for_status()
-        out: dict[str, list[dict]] = {}
-        for row in _ROW.findall(r.content.decode("utf-8", "replace")):
-            c = [html.unescape(_TAG.sub("", x)).strip() for x in _CELL.findall(row)]
-            if len(c) < 12:
-                continue
-            cash = sum(number(x) or 0 for x in c[7:10])
-            ex = roc_date(c[10])
-            if cash > 0 and ex:
-                out.setdefault(c[0], []).append(
-                    {"ex_date": ex, "pay_date": roc_date(c[11]), "cash": cash})
+        page = r.content.decode("utf-8", "replace")
+        rows = [c for row in _ROW.findall(page)
+                if len(c := [html.unescape(_TAG.sub("", x)).strip() for x in _CELL.findall(row)]) >= 12]
+
+        def read(c):
+            ex, pay = _read(roc_date, c[10]), _read(roc_date, c[11])
+            cash = sum(_read(number, x) or 0 for x in (c[7:10] if _PREFERRED.fullmatch(c[0]) else c[7:9]))
+            return (c[0], {"ex_date": ex, "pay_date": pay, "cash": cash}) if cash > 0 and ex else None
+        out = _by_code(_each(rows, read))
         if not out and year < clock.today().year:
             raise ValueError("公開資訊觀測站的表格解不出任何一筆，版面可能改了")
+        if not rows and not _NO_DATA.search(page) and (_BLOCKED.search(page) or "<table" not in page):
+            raise ValueError("公開資訊觀測站回的不是配息的表格")
         return out
     # 去年那一張已經不會再有新公告，放一天；今年的才需要跟著官方。
     # ★ 這一支的期限比別人長很多。公開資訊觀測站回得很慢，而且是對方慢、不是
@@ -477,10 +549,10 @@ def twse_etf_dividends(code: str, today: date) -> list[dict]:
             startDate=f"{today.year - 2}0101", endDate=f"{today.year + 1}1231",
         )
         out = []
-        for r in data.get("data") or []:
-            ex = roc_date(r[2])
+        for r in _twse_rows(data):
+            ex = _read(roc_date, r[2])
             if ex:
-                out.append({"ex_date": ex, "pay_date": roc_date(r[4]), "cash": number(r[5])})
+                out.append({"ex_date": ex, "pay_date": _read(roc_date, r[4]), "cash": _read(number, r[5])})
         return out
     return _cached(("twse_etf", code), _TTL, load, fresh=_announce_fresh)
 
@@ -494,12 +566,11 @@ def tpex_past_dividends(today: date) -> dict[str, list[dict]]:
             "https://www.tpex.org.tw/www/zh-tw/bulletin/exDailyQ", response="json",
             startDate=f"{today - timedelta(days=400):%Y/%m/%d}", endDate=f"{today:%Y/%m/%d}",
         )
-        out: dict[str, list[dict]] = {}
-        for r in data["tables"][0]["data"]:
-            ex, cash = roc_date(r[0]), number(r[6])   # 6 是「息值」
-            if ex and cash:
-                out.setdefault(r[1].strip(), []).append({"ex_date": ex, "cash": cash})
-        return out
+
+        def read(r):
+            ex, cash = _read(roc_date, r[0]), _read(number, r[6])   # 6 是「息值」
+            return (r[1].strip(), {"ex_date": ex, "cash": cash}) if ex and cash else None
+        return _filled(_by_code(_each(data["tables"][0]["data"], read)))
     return _cached(("tpex_past",), _TTL, load, fresh=_announce_fresh)
 
 
@@ -507,13 +578,15 @@ def tpex_upcoming_dividends() -> dict[str, list[dict]]:
     """櫃買「除權除息預告表」。{代號: [{ex_date, cash}]}，cash 可能是 None。"""
     def load():
         rows = _get_json("https://www.tpex.org.tw/openapi/v1/tpex_exright_prepost")
-        out: dict[str, list[dict]] = {}
-        for r in rows:
-            ex = roc_date(r["ExRrightsExDividendDate"])
-            if ex and "息" in r["ExRrightsExDividend"]:
-                out.setdefault(r["SecuritiesCompanyCode"].strip(), []).append(
-                    {"ex_date": ex, "cash": number(r["CashDividend"]) or None})
-        return out
+
+        def read(r):
+            ex = _read(roc_date, r["ExRrightsExDividendDate"])
+            if not ex or "息" not in r["ExRrightsExDividend"]:
+                return None
+            return r["SecuritiesCompanyCode"].strip(), {
+                "ex_date": ex, "cash": _read(number, r["CashDividend"]) or None}
+        # 這幾天沒有公司要除息時，這張表真的可以是空的。
+        return _by_code(_each(rows, read))
     return _cached(("tpex_upcoming",), _TTL, load, fresh=_announce_fresh)
 
 
@@ -529,7 +602,7 @@ def tpex_etf_pay_dates(code: str) -> dict[date, date]:
                           stkNo=code, lang="zh-tw")
         out = {}
         for r in rows:
-            ex, pay = roc_date(r.get("divDate")), roc_date(r.get("inDate"))
+            ex, pay = _read(roc_date, r.get("divDate")), _read(roc_date, r.get("inDate"))
             if ex and pay:
                 out[ex] = pay
         return out
@@ -550,15 +623,15 @@ def monthly_prices(market: str, code: str, year: int) -> dict[int, float]:
                 "https://www.twse.com.tw/rwd/zh/afterTrading/FMSRFK",
                 date=f"{year}0101", stockNo=code, response="json",
             )
-            rows = data.get("data") or []
+            rows = _twse_rows(data)
         else:
             data = _post_json(
                 "https://www.tpex.org.tw/www/zh-tw/statistics/monthlyStock",
                 code=code, date=year, response="json",
             )
-            tables = data.get("tables") or []
+            tables = data["tables"]
             rows = tables[0].get("data") or [] if tables else []
-        return {int(r[1]): p for r in rows if (p := number(r[4]))}
+        return {int(r[1]): p for r in rows if (p := _read(number, r[4]))}
     # 過去的年份不會再變，放一天。
     ttl = _TTL if year >= clock.today().year else 86400
     return _cached(("monthly", market, code, year), ttl, load)

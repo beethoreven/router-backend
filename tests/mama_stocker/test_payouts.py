@@ -62,7 +62,7 @@ def test_reply_for_ex_date_passed_pay_date_not_announced(at):
     sym = market.Symbol("00950B", "測試債", "otc")
     history = [Payout(date(2026, 8, 13), date(2026, 9, 8), 0.5),
                Payout(date(2026, 10, 13), date(2026, 11, 8), 0.6, pay_estimated=True)]
-    text = handler._dividend(sym, ("shares", 1000), 10.0, history, 1, 6.0)
+    text = handler._dividend(sym, ("shares", 1000), 10.0, history, 1)
     assert text == ("下次配息日：尚未公告\n"
                     "預期配息金額：600 元\n"
                     "最晚何時前要購入：2026/10/13（已過）")

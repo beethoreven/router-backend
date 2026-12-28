@@ -312,3 +312,76 @@ def test_yahoo_unexpected_format_is_a_failure(monkeypatch, data):
     _yahoo_returns(monkeypatch, data)
     with pytest.raises(ValueError):
         sources.yahoo_quote("otc", "8069")
+
+
+# ── 官方有回答，但是不能用 ───────────────────────────────────────
+
+@pytest.mark.parametrize("quote", [
+    {"date": None, "last": 2360.0, "prev_close": 2395.0},                 # 不知道是不是今天的
+    {"date": date(2026, 11, 12), "last": None, "prev_close": None},       # 沒有任何價格
+])
+def test_realtime_answer_that_cannot_be_used_falls_back(at, monkeypatch, quote):
+    at(2026, 11, 12, 10, 0)
+    _realtime_down(monkeypatch, yahoo=YAHOO_NOW)
+    monkeypatch.setattr(sources, "realtime", lambda m, c: quote)
+    _table(monkeypatch, date(2026, 11, 11))
+    assert market.price(TSMC) == (True, 2355.0, True)
+
+
+def test_a_zero_on_the_closing_table_is_not_a_price(at, monkeypatch):
+    at(2026, 11, 12, 18, 0)
+    _realtime_down(monkeypatch)
+    _table(monkeypatch, date(2026, 11, 12), close=0.0)
+    with pytest.raises(ConnectionError):
+        market.price(TSMC)
+
+
+# ── 其中一個市場的收盤表抓不到 ───────────────────────────────────
+
+def _listed_table_down(monkeypatch):
+    def down():
+        raise ConnectionError("連不上")
+    monkeypatch.setattr(sources, "twse_quotes", down)
+    monkeypatch.setattr(sources, "tpex_quotes", lambda: {
+        "9982": {"name": "小鹿科", "close": 58.0, "date": date(2026, 11, 11)},
+        "9974": {"name": "M77", "close": 77.0, "date": date(2026, 11, 11)}})
+
+
+def test_the_other_market_is_still_searched(monkeypatch):
+    _listed_table_down(monkeypatch)
+    assert market.by_code("9982") == market.by_name("小鹿科") == market.Symbol("9982", "小鹿科", "otc")
+    assert market.by_name("m77") == market.Symbol("9974", "M77", "otc")     # 大小寫不同算同一個字
+
+
+def test_not_found_while_a_table_is_down_is_an_error_not_a_miss(monkeypatch):
+    """可能就在抓不到的那一張上，不能說沒有這支股票。"""
+    _listed_table_down(monkeypatch)
+    for find in (market.by_code, market.by_name):
+        with pytest.raises(ConnectionError):
+            find("2330")
+
+
+# ── 配息：現價問不到 ─────────────────────────────────────────────
+
+ANNOUNCED = [Payout(date(2026, 9, 16), date(2026, 10, 8), 5.0),
+             Payout(date(2026, 12, 9), date(2027, 1, 7), 6.0)]
+
+
+def test_announced_dividend_in_shares_needs_no_price(at, monkeypatch):
+    at(2026, 11, 12, 10, 0)
+    _realtime_down(monkeypatch)
+    _table(monkeypatch, date(2026, 11, 11))
+    monkeypatch.setattr(market, "payouts", lambda sym: ANNOUNCED)
+    assert _ask("台積電 配息 3張") == ("下次配息日：2027/1/7\n預期配息金額：18,000 元\n"
+                                  "最晚何時前要購入：2026/12/9")
+    assert _ask("台積電 配息 1000").startswith("現在查不到股價")
+
+
+def test_an_estimate_without_a_price_is_an_error_not_zero(at, monkeypatch):
+    at(2026, 11, 12, 10, 0)
+    _realtime_down(monkeypatch)
+    _table(monkeypatch, date(2026, 11, 11))
+    monkeypatch.setattr(sources, "twse_yields", lambda: {"2330": 0.96})
+    monkeypatch.setattr(market, "payouts", lambda sym: ANNOUNCED[:1])
+    with pytest.raises(LookupError):
+        _ask("台積電 配息 3張")
