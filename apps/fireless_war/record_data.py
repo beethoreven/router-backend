@@ -1,6 +1,10 @@
 """場次檔案(record):檔名怎麼組、去哪裡找、請 Apps Script 建立。
 
 查(GET)與建(POST)刻意分開:要不要建立由前端在 GET 回 404 之後決定。
+
+同一個場次只會有一份檔案。同名的檔案有兩份時,主持人改的可能是這一份、網站讀的卻是另一份,所以:
+- 建立之前先查一次,已經有了就回傳原本那一份;同時要建立同一個場次的請求,一個做完才輪到下一個。
+- Drive 的檔名搜尋要過幾秒才找得到新檔案,這段時間靠記憶體裡的 ID 直接問那個檔案。
 """
 
 from __future__ import annotations
@@ -8,6 +12,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
+import threading
+import time
+from collections import OrderedDict
+from contextlib import contextmanager
+from typing import Iterator
 
 from . import config, google_access
 
@@ -24,23 +33,84 @@ def validate_datetime_param(datetime_str: str) -> str:
     return datetime_str
 
 
-def find_record(datetime_str: str, email: str, *, demo: bool = False) -> str | None:
-    """demo 對任何 Google 帳號開放,所以只找替這個帳號建的那一份:不同的人選同一個日期時間,各有各的場次檔。"""
-    if demo:
-        files = config.get().demo
-        return google_access.find_file_by_name(
-            f"{files.filename_prefix}{datetime_str}", files.folder_id, mark=_visitor_mark(email))
-    files = config.get().game
-    return google_access.find_file_by_name(f"{files.filename_prefix}{datetime_str}", files.folder_id)
+# 記得最近建立的幾份。場次一天沒有幾個,這個上限只是不讓記憶一直變大。
+MAX_REMEMBERED = 200
+# 檔案剛建立時,服務帳號可能還沒拿到權限,直接問也說沒有。這段時間相信它在,過了才當成被刪掉。
+SETTLING_SECONDS = 60
+# 等同一個場次建立完最多等多久:查一次加上建立一次的時間上限。
+MAX_WAIT_SECONDS = google_access.GOOGLE_TIMEOUT_SECONDS + google_access.APPS_SCRIPT_TIMEOUT_SECONDS
+
+_Key = tuple[str, str]  # (檔名, 訪客的 email;正式場次大家共用,是空字串)
 
 
-def create_record(datetime_str: str, editor_email: str, *, demo: bool = False):
-    """(spreadsheet_id, warning)。Apps Script 是同步的:回來時檔案已經建好。"""
-    if demo:
-        return google_access.create_via_apps_script(
-            config.get().demo, datetime_str, editor_email,
-            description=f"Demo copy for {editor_email} ({_visitor_mark(editor_email)})")
-    return google_access.create_via_apps_script(config.get().game, datetime_str, editor_email)
+class Records:
+    """查與建場次檔。記得的東西只放在記憶體(服務只有一個 worker),重啟就忘掉。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._created: OrderedDict[_Key, tuple[str, float]] = OrderedDict()  # -> (ID, 什麼時候建的)
+        self._creating: dict[_Key, tuple[threading.Lock, int]] = {}          # -> (鎖, 有幾個請求在用)
+
+    def find(self, datetime_str: str, email: str, *, demo: bool = False) -> str | None:
+        """demo 對任何 Google 帳號開放,所以只找替這個帳號建的那一份:不同的人選同一個日期時間,各有各的場次檔。"""
+        files = config.get().demo if demo else config.get().game
+        name = f"{files.filename_prefix}{datetime_str}"
+        marked = {"mark": _visitor_mark(email)} if demo else {}
+        return (google_access.find_file_by_name(name, files.folder_id, **marked)
+                or self._just_created((name, email if demo else ""), files.folder_id))
+
+    def create(self, datetime_str: str, email: str, *, demo: bool = False) -> tuple[str, str | None, bool]:
+        """(spreadsheet_id, warning, 是不是原本就有的)。Apps Script 是同步的:回來時檔案已經建好。"""
+        files = config.get().demo if demo else config.get().game
+        key = (f"{files.filename_prefix}{datetime_str}", email if demo else "")
+        with self._one_at_a_time(key):
+            existing = self.find(datetime_str, email, demo=demo)
+            if existing is not None:
+                return existing, None, True
+            described = {"description": f"Demo copy for {email} ({_visitor_mark(email)})"} if demo else {}
+            spreadsheet_id, warning = google_access.create_via_apps_script(files, datetime_str, email, **described)
+            with self._lock:
+                self._created[key] = (spreadsheet_id, time.monotonic())
+                while len(self._created) > MAX_REMEMBERED:
+                    self._created.popitem(last=False)
+            return spreadsheet_id, warning, False
+
+    def _just_created(self, key: _Key, folder_id: str) -> str | None:
+        """檔名搜尋說沒有時再看這裡:剛建立的那一份還在(沒有刪掉、改名、移走)就是它。"""
+        with self._lock:
+            spreadsheet_id, created_at = self._created.get(key, (None, 0.0))
+        if spreadsheet_id is None:
+            return None
+        file = google_access.file_details(spreadsheet_id)
+        if file is None:
+            still_there = time.monotonic() - created_at < SETTLING_SECONDS
+        else:
+            still_there = not file.get("trashed") and file.get("name") == key[0] and folder_id in file.get("parents", [])
+        if still_there:
+            return spreadsheet_id
+        with self._lock:
+            self._created.pop(key, None)
+        return None
+
+    @contextmanager
+    def _one_at_a_time(self, key: _Key) -> Iterator[None]:
+        with self._lock:
+            lock, users = self._creating.get(key, (threading.Lock(), 0))
+            self._creating[key] = (lock, users + 1)
+        try:
+            if not lock.acquire(timeout=MAX_WAIT_SECONDS):
+                raise google_access.AppsScriptError("同一個場次正在建立,請稍後再按一次讀取")
+            try:
+                yield
+            finally:
+                lock.release()
+        finally:
+            with self._lock:
+                lock, users = self._creating[key]
+                if users > 1:
+                    self._creating[key] = (lock, users - 1)
+                else:
+                    del self._creating[key]
 
 
 def _visitor_mark(email: str) -> str:

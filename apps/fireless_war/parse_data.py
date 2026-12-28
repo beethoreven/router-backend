@@ -45,6 +45,9 @@ ILLEGAL_BUSINESS_KEYS = ["finance", "sex", "drug", "arms"]
 # 「風頭事業」平手時的優先序:毒品 > 金融(闇金)> 軍火 > 色情
 HOT_BUSINESS_PRIORITY = ["drug", "finance", "arms", "sex"]
 
+# 每個回合的分頁從這一列開始,一列一個角色
+FIRST_CHARACTER_ROW = 4
+
 GLOBAL_PARAM_SHEET = "Global_Param"
 ORIGINAL_STATUS_SHEET = "OriginalStatus"
 
@@ -78,11 +81,11 @@ def _resolve_format(day: str, type: str):
     return REPORT_FORMAT
 
 
-def _to_int(value):
+def _to_int(value, sheet_name: str, cell: str):
     """儲存格顯示值轉 int(空字串為 0,去掉千分位與空白)。
 
-    不是數字時丟 RuntimeError 而不是 ValueError:路由把 ValueError 當成參數錯誤(400),
-    儲存格內容有問題是資料面的問題。
+    不是數字時說出是哪一格,主持人才知道要改哪裡。丟 RuntimeError 而不是 ValueError:路由把
+    ValueError 當成參數錯誤(400),儲存格內容有問題是資料面的問題。
     """
     if value in ("", None):
         return 0
@@ -91,7 +94,8 @@ def _to_int(value):
     try:
         return int(normalized)
     except ValueError as e:
-        raise RuntimeError(f"儲存格數值無法轉成數字:{value!r}") from e
+        shown = normalized if len(normalized) <= 20 else f"{normalized[:20]}…"
+        raise google_access.SheetError(f"儲存格數值無法轉成數字:「{sheet_name}」分頁的 {cell} 是「{shown}」") from e
 
 
 def _cell_value(batch_values, idx, default=""):
@@ -108,7 +112,7 @@ def _read_round_batch(sheet_name: str, spreadsheet_id: str):
     """
     ranges = [
         f"'{sheet_name}'!A1",
-        f"'{sheet_name}'!A4:J8",
+        f"'{sheet_name}'!A{FIRST_CHARACTER_ROW}:J8",
         f"{GLOBAL_PARAM_SHEET}!B3",
         f"{GLOBAL_PARAM_SHEET}!B4",
         f"{GLOBAL_PARAM_SHEET}!B5",
@@ -125,14 +129,15 @@ def _read_round_batch(sheet_name: str, spreadsheet_id: str):
         "oniwara_out": _cell_value(batch, 2) == "是",
         "mike_out": _cell_value(batch, 3) == "是",
         "kouno_single": _cell_value(batch, 4) == "是",
-        "legal_basic": _to_int(_cell_value(batch, 5, "0")),
-        "illegal_basic": _to_int(_cell_value(batch, 6, "0")),
-        "broken_target": _to_int(_cell_value(batch, 7, "0")),
+        "legal_basic": _to_int(_cell_value(batch, 5, "0"), ORIGINAL_STATUS_SHEET, "M3"),
+        "illegal_basic": _to_int(_cell_value(batch, 6, "0"), ORIGINAL_STATUS_SHEET, "M4"),
+        "broken_target": _to_int(_cell_value(batch, 7, "0"), ORIGINAL_STATUS_SHEET, "M5"),
         "kiyoshiro_escape": _cell_value(batch, 8) == "是",
     }
 
 
-def _rows_to_business_level(rows, format_fields, is_report_format: bool, kouno_single: bool, character_slugs=None):
+def _rows_to_business_level(rows, format_fields, is_report_format: bool, kouno_single: bool, sheet_name: str,
+                            character_slugs=None):
     """A4:J8 原始列 -> 英文 key 格式。
 
     kouno_single=False 時,河野麗一當次的積分設為 None、併加到 PH-003;金錢欄位不受影響。
@@ -141,7 +146,7 @@ def _rows_to_business_level(rows, format_fields, is_report_format: bool, kouno_s
         character_slugs = CHARACTER_SLUGS
 
     business_level = {}
-    for row in rows:
+    for row_number, row in enumerate(rows, start=FIRST_CHARACTER_ROW):
         char_name = row[0] if row else ""
         slug = character_slugs.get(char_name)
         if slug is None:
@@ -151,19 +156,19 @@ def _rows_to_business_level(rows, format_fields, is_report_format: bool, kouno_s
         for idx, field_name in enumerate(format_fields):
             if field_name is None or idx in (0, 1):
                 continue
-            value = row[idx] if idx < len(row) else ""
+            number = _to_int(row[idx] if idx < len(row) else "", sheet_name, f"{'ABCDEFGHIJ'[idx]}{row_number}")
             if field_name in BUSINESS_KEY_MAP:
-                entry[BUSINESS_KEY_MAP[field_name]] = _to_int(value)
+                entry[BUSINESS_KEY_MAP[field_name]] = number
             elif field_name == "持有金錢":
-                entry["owned_money"] = _to_int(value)
+                entry["owned_money"] = number
             elif field_name == "當前積分":
-                entry["current_integral"] = _to_int(value)
+                entry["current_integral"] = number
             elif field_name == "應得收入":
-                entry["expected_income"] = _to_int(value)
+                entry["expected_income"] = number
             elif field_name == "應持金錢":
-                entry["expected_money"] = _to_int(value)
+                entry["expected_money"] = number
             elif field_name == "預期積分":
-                entry["expected_integral"] = _to_int(value)
+                entry["expected_integral"] = number
 
         business_level[slug] = entry
 
@@ -225,7 +230,7 @@ def build_round_response(day: str, type: str, spreadsheet_id: str, character_slu
     batch = _read_round_batch(sheet_name, spreadsheet_id)
 
     business_level = _rows_to_business_level(
-        batch["rows"], format_fields, is_report_format, batch["kouno_single"], character_slugs
+        batch["rows"], format_fields, is_report_format, batch["kouno_single"], sheet_name, character_slugs
     )
     legal_business, illegal_business = _compute_business_totals(
         business_level, batch["oniwara_out"], batch["legal_basic"], batch["illegal_basic"]
