@@ -143,3 +143,26 @@ def test_check_tells_the_server_time(client, db):
     data = client.post("/api/v1/check", json=_body(), headers=pass_headers()).get_json()
     sent = datetime.fromisoformat(data["server_time"])
     assert sent.tzinfo is not None and abs(datetime.now(sent.tzinfo) - sent) < timedelta(minutes=1)
+
+
+# ── 公開的公用資料(網站用)────────────────────────────────────
+
+def test_datasets_for_the_website_are_what_is_published(client, db):
+    """不用登入,內容跟每日檢查給的一樣,不附版本(發布的時間)。"""
+    client.post("/api/v1/check", json=_body(), headers=pass_headers())  # 載入快取
+    checked = client.post("/api/v1/check", json=_body(), headers=pass_headers()).get_json()["datasets"]
+    resp = client.get("/api/v1/datasets", headers={"Origin": "http://localhost:8003"})
+    assert resp.status_code == 200
+    assert resp.get_json() == {name: entry["content"] for name, entry in checked.items()}
+    assert resp.headers["Access-Control-Allow-Origin"] == "http://localhost:8003"
+    resp = client.get("/api/v1/datasets", headers={"Origin": "https://evil.example"})
+    assert "Access-Control-Allow-Origin" not in resp.headers
+
+
+def test_datasets_never_touch_the_database(client, monkeypatch):
+    """任何人都打得到:還沒載入就說等一下,不能替他去連資料庫。"""
+    def boom(*_a, **_k):
+        raise AssertionError("這條路徑不應該碰資料庫")
+    monkeypatch.setattr(app_db.database, "connection", boom)
+    resp = client.get("/api/v1/datasets")
+    assert resp.status_code == 503 and resp.get_json()["code"] == "not_ready"
