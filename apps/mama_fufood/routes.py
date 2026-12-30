@@ -216,6 +216,22 @@ def check():
     return jsonify(result)
 
 
+@bp.get("/api/v1/datasets")
+def published_datasets():
+    """現在發布的副食品清單與單位:網站顯示紀錄時,用它把編號換成名稱。
+
+    不用登入:內容本來就是公開的(App 內建一份),也不收、不記任何東西。
+    ★ 只讀記憶體,還沒載入就回 503,不去連資料庫:不然任何人一直打,就能讓資料庫一直醒著。
+    ★ 不附版本:版本就是發布的時間。
+    """
+    snap = cache.public.snapshot()
+    if snap is None:
+        return _error(503, "not_ready", "暫時無法取得資料，請稍後再試")
+    reply = jsonify({name: release["content"] for name, release in snap["datasets"].items()})
+    reply.headers["Cache-Control"] = "public, max-age=300"
+    return reply
+
+
 # ── 意見回饋 ──────────────────────────────────────────────────
 
 def _short_text(body: dict, key: str, max_len: int, required: bool = True) -> str:
